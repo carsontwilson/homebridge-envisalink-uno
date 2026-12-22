@@ -11,7 +11,7 @@ A Homebridge plugin for the **EnvisaLink UNO** security system module. Auto-disc
 
 - EnvisaLink UNO module (not compatible with EVL-2DS, EVL-3, or EVL-4)
 - Homebridge v1.8.0 or v2.0.0+
-- Node.js v22.10.0+
+- Node.js 22 (v22.10.0+), 24 or 26
 
 ---
 

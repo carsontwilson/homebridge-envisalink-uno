@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.11 (2026-12-21)
+
+### Compatibility
+- Support Node.js 26. Supported versions are now Node 22 (v22.10.0+), 24 and 26,
+  matching the current Node LTS lines. Node 20 reached end of life in April 2026
+  and is no longer listed.
+
 ## 1.0.10 (2026-07-22)
 
 ### Bug Fixes

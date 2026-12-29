@@ -43,7 +43,13 @@ export class ZoneAccessory {
       ?? accessory.addService(serviceType, zone.name);
 
     this.service.getCharacteristic(characteristic)
-      .onGet(() => this.toHomeKit(this.client.isZoneFaulted(zone.zoneNumber)));
+      .onGet(() => {
+        if (!this.client.isOnline()) {
+          // Not "closed": the plugin does not know. The Home app shows "No Response".
+          throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+        }
+        return this.toHomeKit(this.client.isZoneFaulted(zone.zoneNumber));
+      });
 
     client.on('zoneUpdate', (update) => {
       if (update.zoneNumber !== zone.zoneNumber) {

@@ -46,7 +46,15 @@ const MAX_ZONES = 128;
 const MAX_PARTITIONS = 8;
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const HEARTBEAT_TIMEOUT_MS = 180_000;
+/** First reconnect delay; it doubles after each failed attempt, up to the maximum. */
 const RECONNECT_DELAY_MS = 10_000;
+const RECONNECT_MAX_DELAY_MS = 300_000;
+/** A connection that has not logged in by then is given up and retried. */
+const LOGIN_TIMEOUT_MS = 20_000;
+/** How long the last known state stays valid after the connection drops. */
+const OFFLINE_GRACE_MS = 30_000;
+/** Drop buffered data that never ends in a line break, past this size. */
+const MAX_BUFFER = 65_536;
 /** How long the panel has to report a partition change after a command. */
 const CONFIRM_MS = 5_000;
 /** Gap between keypresses; sent faster, the UNO can answer "buffer overrun". */
@@ -63,9 +71,17 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
   private buffer = '';
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private loginTimer: NodeJS.Timeout | null = null;
   private pending: PendingCommand | null = null;
   private lastMessageAt = 0;
   private loggedIn = false;
+  /** True once this connection has received the partition state. */
+  private stateReceived = false;
+  /** When a connection with live state last closed; 0 = never online. */
+  private lastOnlineAt = 0;
+  /** Connection attempts in a row that did not log in. */
+  private failedAttempts = 0;
+  private lastError = '';
   private announced = false;
   private destroyed = false;
 
@@ -89,40 +105,89 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
     }
     this.log.debug(`Connecting to ${this.host}:${TPI_PORT}`);
     this.loggedIn = false;
+    this.stateReceived = false;
     this.announced = false;
     this.buffer = '';
+    this.lastError = '';
 
     const socket = new net.Socket();
     this.socket = socket;
     socket.setEncoding('utf8');
 
+    // Covers both an address that never answers and a UNO that never logs in.
+    this.loginTimer = setTimeout(() => {
+      this.lastError = `no login within ${LOGIN_TIMEOUT_MS / 1000} seconds`;
+      socket.destroy();
+    }, LOGIN_TIMEOUT_MS);
+
     socket.on('data', (data: string) => {
       this.lastMessageAt = Date.now();
       this.buffer += data;
+      if (this.buffer.length > MAX_BUFFER) {
+        this.log.debug('Discarding unterminated data from the UNO');
+        this.buffer = '';
+      }
       this.processBuffer();
     });
 
-    socket.on('close', () => {
-      this.stopHeartbeat();
-      if (this.destroyed) {
-        return; // Homebridge is shutting down
-      }
-      this.log.warn('TPI connection closed');
-      this.settlePending('commandUnconfirmed');
-      this.scheduleReconnect();
-    });
+    socket.on('close', () => this.handleClose(socket));
 
     socket.on('error', (err) => {
-      this.log.error(`TPI socket error: ${err.message}`);
+      this.lastError = err.message;
+      this.log.debug(`TPI socket error: ${err.message}`);
     });
 
     socket.connect(TPI_PORT, this.host);
+  }
+
+  /**
+   * True while the plugin knows the panel's state: logged in with a state
+   * dump, or disconnected for less than OFFLINE_GRACE_MS. Otherwise the
+   * accessories answer HomeKit with "No Response" instead of a stale or
+   * made-up state.
+   */
+  isOnline(): boolean {
+    return (this.loggedIn && this.stateReceived) || Date.now() - this.lastOnlineAt < OFFLINE_GRACE_MS;
+  }
+
+  private handleClose(socket: net.Socket): void {
+    if (socket !== this.socket) {
+      return;
+    }
+    this.stopHeartbeat();
+    this.clearTimer(this.loginTimer);
+    if (this.destroyed) {
+      return; // Homebridge is shutting down
+    }
+    this.settlePending('commandUnconfirmed');
+
+    if (this.loggedIn) {
+      if (this.stateReceived) {
+        this.lastOnlineAt = Date.now();
+      }
+      this.log.warn('Lost the connection to the UNO: reconnecting');
+    } else {
+      // Log the first failure; repeats go to the debug log until it recovers.
+      this.failedAttempts++;
+      const reason = this.lastError ? `: ${this.lastError}` : '';
+      if (this.failedAttempts === 1) {
+        this.log.warn(
+          `Cannot connect to the UNO at ${this.host}${reason}. ` +
+          'Retrying, less often each time (at most every 5 minutes).',
+        );
+      } else {
+        this.log.debug(`Connection attempt ${this.failedAttempts} failed${reason}`);
+      }
+    }
+    this.loggedIn = false;
+    this.scheduleReconnect();
   }
 
   destroy(): void {
     this.destroyed = true;
     this.stopHeartbeat();
     this.clearTimer(this.reconnectTimer);
+    this.clearTimer(this.loginTimer);
     this.settlePending();
     this.socket?.destroy();
   }
@@ -309,9 +374,14 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
     if (message.startsWith('^')) {
       this.handleCommandResult(code, data);
     } else if (message.startsWith('FAILED')) {
-      this.log.error('TPI login failed: check the password in the plugin settings');
+      this.lastError = 'login failed';
+      if (this.failedAttempts === 0) {
+        this.log.error('TPI login failed: check the password in the plugin settings');
+      }
     } else if (message.startsWith('OK')) {
       this.loggedIn = true;
+      this.failedAttempts = 0;
+      this.clearTimer(this.loginTimer);
       this.startHeartbeat();
     }
     // Other messages (e.g. %00 keypad updates, %04 bypass state) carry nothing we use.
@@ -356,6 +426,7 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
 
   /** `%02`: one status byte (hex) per partition slot, 8 slots. */
   private parsePartitionState(data: string): void {
+    this.stateReceived = true;
     for (let i = 0; i < MAX_PARTITIONS; i++) {
       const hex = data.slice(i * 2, i * 2 + 2);
       const statusCode = parseInt(hex, 16);
@@ -436,11 +507,14 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
       return;
     }
     this.clearTimer(this.reconnectTimer);
+    // 10 s, then 10 s, 20 s, 40 s … after each failed attempt in a row, up to 5 minutes.
+    const doublings = Math.max(this.failedAttempts - 1, 0);
+    const delay = Math.min(RECONNECT_DELAY_MS * 2 ** doublings, RECONNECT_MAX_DELAY_MS);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.log.info('Reconnecting to the UNO…');
+      this.log.debug('Reconnecting to the UNO');
       this.connect();
-    }, RECONNECT_DELAY_MS);
+    }, delay);
   }
 
   private clearTimer(timer: NodeJS.Timeout | null): void {

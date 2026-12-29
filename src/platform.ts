@@ -62,7 +62,15 @@ export class EnvisalinkUnoPlatform implements DynamicPlatformPlugin {
     new PartitionAccessory(this.api, this.getOrCreateAccessory(partitionUUID, partitionName), client, pin, this.log);
 
     for (const zone of zones) {
+      if (!Number.isInteger(zone.zoneNumber) || zone.zoneNumber < 1 || zone.zoneNumber > 128) {
+        this.log.warn(`Skipping zone "${zone.name}": the zone number must be 1 to 128`);
+        continue;
+      }
       const uuid = this.api.hap.uuid.generate(`${PLUGIN_NAME}:zone:${zone.zoneNumber}`);
+      if (activeUUIDs.has(uuid)) {
+        this.log.warn(`Skipping zone "${zone.name}": zone ${zone.zoneNumber} is configured twice`);
+        continue;
+      }
       activeUUIDs.add(uuid);
       new ZoneAccessory(this.api, this.getOrCreateAccessory(uuid, zone.name), client, zone, this.log);
     }

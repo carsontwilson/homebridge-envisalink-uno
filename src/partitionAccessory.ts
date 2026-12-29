@@ -18,6 +18,8 @@ export class PartitionAccessory {
   private statusFault: CharacteristicValue;
   /** Unrecognised statuses already warned about, so each is logged once. */
   private readonly unknownStatuses = new Set<string>();
+  /** The panel's last reported status, e.g. READY or EXIT_DELAY. */
+  private panelStatus = '';
 
   constructor(
     private readonly api: API,
@@ -41,14 +43,14 @@ export class PartitionAccessory {
       ?? accessory.addService(Service.SecuritySystem);
 
     this.service.getCharacteristic(Characteristic.SecuritySystemCurrentState)
-      .onGet(() => this.currentState);
+      .onGet(() => this.whenOnline(this.currentState));
 
     this.service.getCharacteristic(Characteristic.SecuritySystemTargetState)
-      .onGet(() => this.targetState)
+      .onGet(() => this.whenOnline(this.targetState))
       .onSet((value) => this.setTargetState(value));
 
     this.service.getCharacteristic(Characteristic.StatusFault)
-      .onGet(() => this.statusFault);
+      .onGet(() => this.whenOnline(this.statusFault));
 
     client.on('partitionUpdate', (update) => {
       if (update.partition === PARTITION) {
@@ -69,8 +71,17 @@ export class PartitionAccessory {
     });
   }
 
+  /** Answers HomeKit with "No Response" while the panel's state is unknown. */
+  private whenOnline(value: CharacteristicValue): CharacteristicValue {
+    if (!this.client.isOnline()) {
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
+    return value;
+  }
+
   private handlePartitionUpdate(update: PartitionUpdate): void {
     const { Characteristic } = this.api.hap;
+    this.panelStatus = update.status;
     const Current = Characteristic.SecuritySystemCurrentState;
     const Target = Characteristic.SecuritySystemTargetState;
 
@@ -194,10 +205,22 @@ export class PartitionAccessory {
         this.log.info('HomeKit requested: arm Away');
         sent = this.client.sendAwayArm(PARTITION);
         break;
-      case Target.NIGHT_ARM:
+      case Target.NIGHT_ARM: {
         this.log.info('HomeKit requested: arm Night (no entry delay, keypad *9 + PIN)');
-        sent = this.client.sendNightArm(this.requirePin('arm Night'), PARTITION);
+        const pin = this.requirePin('arm Night');
+        // Night is typed on the keypad, and a user code typed while the panel
+        // is armed or arming could disarm it. Only type it on a ready panel.
+        if (this.panelStatus !== 'READY' && this.panelStatus !== 'READY_BYPASS') {
+          this.log.warn(this.panelStatus === 'NOT_READY'
+            ? 'Cannot arm Night: the panel is not ready (a zone is open)'
+            : `Cannot arm Night while the panel is ${this.describePanelStatus()}: disarm first`);
+          // Put the Home app back once HomeKit has finished this request.
+          setImmediate(() => this.service.updateCharacteristic(Target, this.targetState));
+          return;
+        }
+        sent = this.client.sendNightArm(pin, PARTITION);
         break;
+      }
       case Target.DISARM:
         this.log.info('HomeKit requested: disarm');
         sent = this.client.sendDisarm(this.requirePin('disarm'), PARTITION);
@@ -211,6 +234,10 @@ export class PartitionAccessory {
       throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
     this.targetState = value;
+  }
+
+  private describePanelStatus(): string {
+    return this.panelStatus ? this.panelStatus.toLowerCase().replace(/_/g, ' ') : 'in an unknown state';
   }
 
   /** The configured PIN, or a HomeKit error if there is no usable one. */

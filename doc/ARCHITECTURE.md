@@ -40,9 +40,10 @@ One persistent TCP connection to `<host>:4025`.
 
 - **Login:** the UNO sends `Login:`, the client writes the password (never logged), and the UNO answers `OK` followed by a full state dump (`%01`, `%02`, `%04`, `%05`, `%06`). The first `%05` after each login is logged as `Connected to EnvisaLink UNO … (firmware …)`.
 - **Messages:** `%01` zone bitfield and `%02` partition status become `zoneUpdate` and `partitionUpdate` events. `%06` trouble bits are logged when they change. Command results (`^CC,RR`) other than 0 are logged as warnings with their meaning.
-- **Arm and disarm:** Stay `^08`, Away `^09`, disarm `^12` with the PIN. Night has no TPI command, so it is typed as keypad keys, one `^03` each, 400 ms apart: `*`, `9`, then the PIN. Only one arm or disarm is tracked at a time; a new one replaces it (disarming during the Night key sequence stops the remaining keys). PIN digits are never logged.
+- **Arm and disarm:** Stay `^08`, Away `^09`, disarm `^12` with the PIN. Night has no TPI command, so it is typed as keypad keys, one `^03` each, 400 ms apart: `*`, `9`, then the PIN. The Security System only does this when the panel is `READY` or `READY_BYPASS`: a user code typed on an armed or arming panel could disarm it. (The panel itself refuses `^08` and `^09` when armed.) Only one arm or disarm is tracked at a time; a new one replaces it (disarming during the Night key sequence stops the remaining keys). PIN digits are never logged.
 - **Commands:** framed `^CC,<data>$`, with the comma even when there is no data. A command can only be sent while logged in; otherwise `send` returns false, and the Security System answers HomeKit with "No Response" instead of pretending the command worked.
-- **Reconnect:** 10 seconds after any close.
+- **Reconnect:** 10 seconds after a connection drops. Attempts that fail in a row wait longer each time (10 s, 20 s, 40 s …, at most 5 minutes). The first failure is logged as a warning (a wrong password as an error), repeats only in the debug log. A connection that has not logged in after 20 seconds is given up.
+- **Online:** `isOnline()` is true while logged in with a state dump, and for 30 seconds after the connection drops. Otherwise every accessory answers HomeKit reads with "No Response" (`SERVICE_COMMUNICATION_FAILURE`), rather than a stale state or the startup default.
 
 ### Keeping the connection alive
 

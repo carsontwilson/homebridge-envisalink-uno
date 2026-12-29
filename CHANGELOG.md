@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.0.15 (2026-12-29)
+
+### Bug Fixes
+- **The Home app showed "Off" and "closed" when the plugin did not know the
+  state**: before the first update from the UNO, and for as long as the UNO
+  was unreachable. The Security System and sensors now show "No Response"
+  until the state is known again (after a 30-second grace period, so a quick
+  reconnect goes unnoticed).
+- **Night is only armed from Off, with the panel ready.** Night types your PIN
+  on the virtual keypad, and a user code typed on an armed or arming panel
+  could disarm it. Switching from Home or Away to Night is now refused with a
+  log message ("disarm first"), and the Home app goes back to the real state.
+- When the UNO is unreachable or the password is wrong, the log no longer gets
+  three lines every 10 seconds. The first failure is logged once; retries wait
+  longer each time, up to 5 minutes. A connection that does not log in within
+  20 seconds is retried.
+
+### Improvements
+- Zones with an invalid number (not 1 to 128) or configured twice are skipped
+  with a warning.
+
 ## 1.0.14 (2026-12-29)
 
 ### Night mode

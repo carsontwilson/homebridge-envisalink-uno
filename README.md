@@ -74,6 +74,8 @@ After Homebridge restarts you will have:
 
 In HomeKit, Night means arming with **no entry delay**: the alarm sounds as soon as a door opens. The UNO's TPI has no command for this, so the plugin types the keypad sequence, `*` `9` and then your PIN, the same as "Arm No Entry (*9)" in the EyezOn app. The panel runs its normal exit delay, then shows as Night in HomeKit (the EyezOn app shows "STAY ARMED - ZERO ENTRY DELAY").
 
+Night can only be armed from **Off**, with the panel ready. To go from Home or Away to Night, turn the alarm off first. Typing a user code on an armed panel could disarm it, so the plugin refuses and the log says why.
+
 This needs UNO firmware 1.1.195 or later. If the panel does not arm, the Home app shows a fault for that attempt and goes back to the real state. Arming with `*9` at the keypad or in the EyezOn app also shows as Night in HomeKit.
 
 ### If arming does not happen
@@ -99,7 +101,7 @@ Discovery guesses each zone's type from its name; you can change it before savin
 [EnvisaLink UNO] Connected to EnvisaLink UNO at 192.168.1.50 (firmware 01.01.198)
 ```
 
-After that, the plugin checks the connection every minute. If the UNO goes quiet for three minutes, the plugin reconnects. After every arm or disarm the plugin expects the panel to report a change within five seconds. If it doesn't, the Security System shows a fault in the Home app, so a command that didn't reach the panel can't go unnoticed. Problems the panel reports (for example AC power failure or a low wireless battery) appear in the log as warnings.
+After that, the plugin checks the connection every minute. If the UNO goes quiet for three minutes, the plugin reconnects. If it cannot reach the UNO, it logs one warning and keeps retrying, less often each time (at most every 5 minutes), and logs `Connected to EnvisaLink UNO …` again when it is back. While the plugin does not know the panel's state, for example when the UNO has been unreachable for more than 30 seconds, the Security System and sensors show **No Response** in the Home app rather than a state that may be wrong. After every arm or disarm the plugin expects the panel to report a change within five seconds. If it doesn't, the Security System shows a fault in the Home app, so a command that didn't reach the panel can't go unnoticed. Problems the panel reports (for example AC power failure or a low wireless battery) appear in the log as warnings.
 
 Turn on Homebridge debug mode to see every message exchanged with the UNO.
 

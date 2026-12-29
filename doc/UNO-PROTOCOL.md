@@ -82,7 +82,7 @@ The UNO takes direct commands, not virtual keypad key presses.
 
 This plugin uses `^08`, `^09`, `^12` and `^0D`.
 
-**Zero-entry-delay arming:** firmware 1.1.195 added it to the TPI, but the command is not documented. `^0A,<partition>` was tried on firmware 01.01.183: the UNO accepted it, but the panel did not arm.
+**Zero-entry-delay arming:** firmware 1.1.195 added it to the TPI, but the command is not documented. `^0A,<partition>` is not it: on firmware 01.01.183 and again on 01.01.198 the UNO answered `^0A,00` (accepted), but the panel did not arm and sent no `%02` change. The EyezOn app labels the mode "Arm No Entry (*9)", a keypad sequence, so the TPI route may be keypress-style rather than a `^` command.
 
 ### Command results
 

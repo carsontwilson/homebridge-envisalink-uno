@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.12 (2026-12-29)
+
+### Bug Fixes
+- Fix the 60-second heartbeat: `^0D` (HostInfo) was sent without the trailing
+  comma the TPI frame format requires (`^0D,$`), so the UNO answered every poll
+  with `^00,03` (syntax error) instead of a `%05` host report. The connection
+  stayed up because any reply counts as traffic, but the poll never worked.
+  Any command sent without data now gets the comma.
+
+### Homebridge certification
+- Add the `supports-hap` keyword (declares the HomeKit transport).
+- `config.schema.json`: list required settings once at the object level
+  (`"required": ["name", "host", "password", "pin"]`) instead of
+  `"required": true` on each field.
+
 ## 1.0.11 (2026-12-21)
 
 ### Compatibility

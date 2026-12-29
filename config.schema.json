@@ -9,26 +9,22 @@
       "name": {
         "title": "Plugin Name",
         "type": "string",
-        "default": "EnvisaLink UNO",
-        "required": true
+        "default": "EnvisaLink UNO"
       },
       "host": {
         "title": "IP Address",
         "type": "string",
         "format": "ipv4",
-        "required": true,
         "description": "IP address of your EnvisaLink UNO on your local network"
       },
       "password": {
         "title": "Password",
         "type": "string",
-        "required": true,
         "description": "EnvisaLink UNO password (default is 'user')"
       },
       "pin": {
         "title": "Alarm PIN",
         "type": "string",
-        "required": true,
         "description": "Your alarm panel PIN for arming and disarming"
       },
       "partitionName": {
@@ -64,7 +60,8 @@
           "required": ["zoneNumber", "name", "sensorType"]
         }
       }
-    }
+    },
+    "required": ["name", "host", "password", "pin"]
   },
   "layout": [
     {

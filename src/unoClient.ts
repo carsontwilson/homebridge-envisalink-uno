@@ -142,8 +142,11 @@ export class UnoClient extends EventEmitter {
       this.log.warn(`Cannot send command — not connected: ${logAs ?? cmd}`);
       return false;
     }
-    this.log.debug(`TPI send: ${logAs ?? cmd}`);
-    this.socket.write(cmd + '$\n');
+    // TPI frames are ^CC,data$ — the comma is required even when there is no
+    // data. Without it the UNO answers ^00,03 (syntax error), e.g. for ^0D.
+    const frame = cmd.includes(',') ? cmd : `${cmd},`;
+    this.log.debug(`TPI send: ${logAs ?? frame}`);
+    this.socket.write(frame + '$\n');
     return true;
   }
 

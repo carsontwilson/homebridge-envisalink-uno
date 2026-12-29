@@ -1,5 +1,42 @@
 # Changelog
 
+## 1.0.13 (2026-12-29)
+
+### Bug Fixes
+- Zone sensors now report their real state when HomeKit reads them. Before,
+  a read always answered "closed" / "no motion" / "not detected", so a door
+  already open when the Home app opened could show as closed until it changed.
+  Live changes were not affected.
+- During the entry delay (a door opened while armed) HomeKit briefly showed the
+  alarm as Disarmed. The current state now stays as it was through exit and
+  entry delays.
+- Arming or disarming while not connected to the UNO now shows "No Response"
+  in the Home app instead of appearing to succeed. Disarming with no PIN
+  configured is refused with a clear log message.
+- Command results from the UNO are checked: anything other than "accepted" is
+  logged as a warning with its meaning (for example "syntax error").
+- Settings screen: saving no longer resets the bridge name, and zone names from
+  the panel are shown as plain text (never interpreted as HTML).
+- The plugin is disabled with a clear message if the password is missing, not
+  only the IP address; a missing PIN is warned about at startup.
+
+### Improvements
+- The log now says `Connected to EnvisaLink UNO at <ip> (firmware <version>)`
+  after each login, and reports panel troubles (AC failure, low battery, …)
+  when they appear and clear.
+- Settings screen errors (wrong password, unreachable IP) are reported cleanly
+  instead of as stack traces in the Homebridge log.
+
+### Housekeeping
+- Package size down from 3.6 MB to about 25 kB: the 1.7 MB icon is no longer
+  shipped (twice), and stray compiled files are gone.
+- Removed unused code (an old discovery module) and the unused `node-fetch`
+  dependency.
+- `displayName` moved to where the Homebridge UI reads it; removed package.json
+  fields Homebridge does not use.
+- Added ESLint (Homebridge's plugin template rules), a LICENSE file, and
+  rewritten docs: `doc/ARCHITECTURE.md` and `doc/UNO-PROTOCOL.md`.
+
 ## 1.0.12 (2026-12-29)
 
 ### Bug Fixes
@@ -40,7 +77,7 @@
   heartbeat even got a chance to run. The UNO's TCP stack does not appear to
   handle OS-level keepalive probes gracefully. The active `^0D` heartbeat poll
   (also from 1.0.8) is unaffected and remains the actual fix for the original
-  idle-connection issue — see `doc/DISARM-SILENT-FAILURE.md`.
+  idle-connection issue — see `doc/ARCHITECTURE.md`.
 
 ## 1.0.8 (2026-07-22)
 
@@ -50,7 +87,7 @@
   without either side noticing — writes were accepted and logged but never
   reached the panel. Now: an active `^0D` heartbeat every 60s, TCP keepalive,
   and disarm confirmation (expects a `%02` partition update within 5s or
-  rebuilds the connection). See `doc/DISARM-SILENT-FAILURE.md`.
+  rebuilds the connection). See `doc/ARCHITECTURE.md`.
 - Surface unconfirmed commands as a `StatusFault` on the SecuritySystem
   accessory instead of only logging them — a failed disarm is now visible in
   the Home app, not just the Homebridge log.
@@ -74,12 +111,8 @@
 ## 0.1.25 (2026-05-13)
 
 ### Documentation
-- Note EyezOn feature request for Night arm TPI command in README
-
-## 0.1.25 (2026-05-13)
-
-### Documentation
 - Document HomeKit arm mode mapping and Night arm limitation in README
+- Note EyezOn feature request for Night arm TPI command in README
 - Night arm maps to Stay arm until EyezOn exposes a native TPI command
 
 ## 0.1.24 (2026-05-13)

@@ -61,21 +61,14 @@
   </div>
 
   <script>
+    const SENSOR_TYPES = ['contact', 'motion', 'smoke', 'co'];
     let currentZones = [];
-    let configSaved = false;
+    let partitionName = 'Home';
 
     homebridge.hideSchemaForm();
     homebridge.disableSaveButton();
 
-    function inferSensorType(name) {
-      const lower = name.toLowerCase();
-      if (/motio|motion|pir/.test(lower)) return 'motion';
-      if (/smok|smoke|fire/.test(lower)) return 'smoke';
-      if (/co\b|carbon/.test(lower)) return 'co';
-      return 'contact';
-    }
-
-    // On load: restore existing config
+    // On load: restore the saved configuration
     homebridge.getPluginConfig().then(configs => {
       const cfg = configs[0] || {};
       if (cfg.host) document.getElementById('host').value = cfg.host;
@@ -84,7 +77,8 @@
 
       if (cfg.zones && cfg.zones.length > 0) {
         currentZones = cfg.zones;
-        renderZones(cfg.zones, cfg.partitionName || 'Home');
+        partitionName = cfg.partitionName || 'Home';
+        renderZones(currentZones);
         homebridge.enableSaveButton();
       }
     });
@@ -100,12 +94,12 @@
       const btn = document.getElementById('discoverBtn');
       btn.disabled = true;
       btn.textContent = 'Discovering...';
-      configSaved = false;
 
       try {
         const result = await homebridge.request('/discover', { host, password });
         currentZones = result.zones;
-        renderZones(result.zones, result.partitionName);
+        partitionName = result.partitionName || 'Home';
+        renderZones(currentZones);
         homebridge.disableSaveButton();
         showStatus(`Found ${result.zones.length} zone(s). Adjust types if needed, then click Save Configuration.`, 'success');
       } catch (err) {
@@ -116,30 +110,29 @@
       }
     }
 
-    function renderZones(zones, partitionName) {
+    // Built with textContent: zone names come from the panel and are never treated as HTML.
+    function renderZones(zones) {
       document.getElementById('partitionTitle').textContent = `Partition: ${partitionName}`;
       const tbody = document.getElementById('zoneTable');
-      tbody.innerHTML = '';
+      tbody.replaceChildren();
 
       for (const zone of zones) {
-        const state = zone.state || '—';
-        const stateClass = state === 'OPEN' ? 'text-danger' : state === 'CLOSED' ? 'text-success' : 'text-muted';
-        const typeOptions = ['contact', 'motion', 'smoke', 'co']
-          .map(t => `<option value="${t}" ${t === zone.sensorType ? 'selected' : ''}>${t}</option>`)
-          .join('');
+        const row = tbody.insertRow();
+        row.insertCell().textContent = zone.zoneNumber;
+        row.insertCell().textContent = zone.name;
 
-        tbody.insertAdjacentHTML('beforeend', `
-          <tr>
-            <td>${zone.zoneNumber}</td>
-            <td>${zone.name}</td>
-            <td class="${stateClass} small">${state}</td>
-            <td>
-              <select class="form-select form-select-sm" id="type-${zone.zoneNumber}">
-                ${typeOptions}
-              </select>
-            </td>
-          </tr>
-        `);
+        const state = zone.state || '—';
+        const stateCell = row.insertCell();
+        stateCell.textContent = state;
+        stateCell.className = 'small ' + (state === 'OPEN' ? 'text-danger' : state === 'CLOSED' ? 'text-success' : 'text-muted');
+
+        const select = document.createElement('select');
+        select.className = 'form-select form-select-sm';
+        select.id = `type-${zone.zoneNumber}`;
+        for (const type of SENSOR_TYPES) {
+          select.add(new Option(type, type, false, type === zone.sensorType));
+        }
+        row.insertCell().append(select);
       }
 
       document.getElementById('results').style.display = 'block';
@@ -154,7 +147,7 @@
       if (!pin) { showStatus('Alarm PIN is required.', 'danger'); return; }
       if (currentZones.length === 0) { showStatus('Please run Discover System first.', 'danger'); return; }
 
-      // Read current dropdown selections — this is what gets saved
+      // The dropdowns hold the sensor types to save.
       const zones = currentZones.map(zone => ({
         zoneNumber: zone.zoneNumber,
         name: zone.name,
@@ -170,11 +163,11 @@
         const updated = {
           ...(currentConfig[0] || {}),
           platform: 'EnvisalinkUNO',
-          name: 'EnvisaLink UNO',
+          name: currentConfig[0]?.name || 'EnvisaLink UNO',
           host,
           password,
           pin,
-          partitionName: document.getElementById('partitionTitle').textContent.replace('Partition: ', ''),
+          partitionName,
           zones,
         };
         await homebridge.updatePluginConfig([updated]);

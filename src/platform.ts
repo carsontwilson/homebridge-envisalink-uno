@@ -8,33 +8,36 @@ import type {
 import { UnoClient } from './unoClient.js';
 import { PartitionAccessory } from './partitionAccessory.js';
 import { ZoneAccessory } from './zoneAccessory.js';
-import type { PluginConfig, ZoneConfig } from './unoProtocol.js';
-
-const PLUGIN_NAME = 'homebridge-envisalink-uno';
-const PLATFORM_NAME = 'EnvisalinkUNO';
+import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
+import type { PluginConfig } from './unoProtocol.js';
 
 export class EnvisalinkUnoPlatform implements DynamicPlatformPlugin {
-  private readonly accessories: Map<string, PlatformAccessory> = new Map();
+  /** Accessories restored from Homebridge's cache, by UUID. */
+  private readonly accessories = new Map<string, PlatformAccessory>();
+  private readonly config: PluginConfig;
   private client: UnoClient | null = null;
-  private config: PluginConfig;
 
   constructor(
     public readonly log: Logger,
     config: PlatformConfig,
     public readonly api: API,
   ) {
-    this.config = config as unknown as PluginConfig;
+    this.config = config as PluginConfig;
 
-    if (!this.config.host) {
-      this.log.error('No host configured — plugin disabled');
+    const { host, password } = this.config;
+    if (!host || !password) {
+      this.log.error('No IP address or password configured: plugin disabled. Open the plugin settings and run Discover System.');
       return;
+    }
+    if (!this.config.pin) {
+      this.log.warn('No alarm PIN configured: disarming from HomeKit will not work.');
     }
 
     this.api.on('didFinishLaunching', () => {
       try {
-        this.discoverDevices();
+        this.setUp(host, password);
       } catch (err) {
-        this.log.error(`Failed to initialize plugin: ${err}`);
+        this.log.error(`Failed to start: ${err instanceof Error ? err.message : String(err)}`);
       }
     });
     this.api.on('shutdown', () => this.client?.destroy());
@@ -44,51 +47,43 @@ export class EnvisalinkUnoPlatform implements DynamicPlatformPlugin {
     this.accessories.set(accessory.UUID, accessory);
   }
 
-  private discoverDevices(): void {
-    const { host, password, pin, zones = [], partitionName = 'Home' } = this.config;
+  private setUp(host: string, password: string): void {
+    const { pin = '', zones = [], partitionName = 'Home' } = this.config;
+    const client = new UnoClient(host, password, this.log);
+    this.client = client;
 
-    this.client = new UnoClient(host, 4025, password, this.log);
+    const activeUUIDs = new Set<string>();
 
-    // Register / restore partition accessory
     const partitionUUID = this.api.hap.uuid.generate(`${PLUGIN_NAME}:partition:1`);
-    const existingPartition = this.accessories.get(partitionUUID);
-    const partitionPlatformAcc = existingPartition ?? this.createAccessory(partitionUUID, partitionName);
-    if (!existingPartition) this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [partitionPlatformAcc]);
+    activeUUIDs.add(partitionUUID);
+    new PartitionAccessory(this.api, this.getOrCreateAccessory(partitionUUID, partitionName), client, pin, this.log);
 
-    const partitionAcc = new PartitionAccessory(this, partitionPlatformAcc, this.client, pin, this.log);
-
-    // Register / restore zone accessories
-    const activeUUIDs = new Set<string>([partitionUUID]);
-
-    for (const zone of zones as ZoneConfig[]) {
+    for (const zone of zones) {
       const uuid = this.api.hap.uuid.generate(`${PLUGIN_NAME}:zone:${zone.zoneNumber}`);
       activeUUIDs.add(uuid);
-
-      const existing = this.accessories.get(uuid);
-      const platformAcc = existing ?? this.createAccessory(uuid, zone.name);
-      if (!existing) this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [platformAcc]);
-
-      new ZoneAccessory(this, platformAcc, this.client, zone, this.log);
+      new ZoneAccessory(this.api, this.getOrCreateAccessory(uuid, zone.name), client, zone, this.log);
     }
 
-    // Unregister stale accessories (zones removed from config)
-    for (const [uuid, acc] of this.accessories) {
+    // Remove accessories for zones that are no longer configured.
+    for (const [uuid, accessory] of this.accessories) {
       if (!activeUUIDs.has(uuid)) {
-        this.log.info(`Removing stale accessory: ${acc.displayName}`);
-        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [acc]);
+        this.log.info(`Removing accessory no longer in the configuration: ${accessory.displayName}`);
+        this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
         this.accessories.delete(uuid);
       }
     }
 
-    // Suppress unused variable warning — partitionAcc subscribes to events in constructor
-    void partitionAcc;
-
-    this.client.connect();
+    client.connect();
   }
 
-  private createAccessory(uuid: string, name: string): PlatformAccessory {
-    const acc = new this.api.platformAccessory(name, uuid);
-    this.accessories.set(uuid, acc);
-    return acc;
+  private getOrCreateAccessory(uuid: string, name: string): PlatformAccessory {
+    const cached = this.accessories.get(uuid);
+    if (cached) {
+      return cached;
+    }
+    const accessory = new this.api.platformAccessory(name, uuid);
+    this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+    this.accessories.set(uuid, accessory);
+    return accessory;
   }
 }

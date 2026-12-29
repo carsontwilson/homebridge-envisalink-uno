@@ -1,6 +1,7 @@
 import type { API } from 'homebridge';
 import { EnvisalinkUnoPlatform } from './platform.js';
+import { PLATFORM_NAME } from './settings.js';
 
-export default (api: API) => {
-  api.registerPlatform('EnvisalinkUNO', EnvisalinkUnoPlatform);
+export default (api: API): void => {
+  api.registerPlatform(PLATFORM_NAME, EnvisalinkUnoPlatform);
 };

@@ -1,83 +1,84 @@
 # homebridge-envisalink-uno
 
+[![certified-by-homebridge](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/homebridge/plugins/latest/assets/badges/homebridge-envisalink-uno.json&style=flat&logo=homebridge&logoColor=white&label=)](https://github.com/homebridge/plugins/wiki/Certified-by-Homebridge)
 [![npm version](https://img.shields.io/npm/v/homebridge-envisalink-uno.svg)](https://www.npmjs.com/package/homebridge-envisalink-uno)
 [![npm downloads](https://img.shields.io/npm/dt/homebridge-envisalink-uno.svg)](https://www.npmjs.com/package/homebridge-envisalink-uno)
 
-A Homebridge plugin for the **EnvisaLink UNO** security system module. Auto-discovers your zones and exposes your alarm system to HomeKit — arm, disarm, stay, and night modes all work natively.
+A Homebridge plugin for the **EnvisaLink UNO** alarm panel. It finds your zones automatically and puts your alarm in HomeKit: arm Home or Away and disarm from the Home app, Siri and automations, with every zone as a sensor.
+
+It talks to the UNO directly on your local network (the UNO's TPI on port 4025). It needs no cloud account and sends nothing anywhere else.
 
 ---
 
 ## Requirements
 
-- EnvisaLink UNO module (not compatible with EVL-2DS, EVL-3, or EVL-4)
-- Homebridge v1.8.0 or v2.0.0+
-- Node.js 22 (v22.10.0+), 24 or 26
+- An EnvisaLink UNO. EVL-2DS, EVL-3 and EVL-4 modules are not supported: use [homebridge-envisalink-ademco](https://github.com/haywirecoder/homebridge-envisalink-ademco) or [homebridge-envisalink](https://github.com/dustindclark/homebridge-envisalink) for those.
+- Homebridge 1.8 or 2.x
+- Node.js 22 (v22.10.0 or later), 24 or 26
 
 ---
 
 ## Installation
 
-Search for **`homebridge-envisalink-uno`** in the Homebridge plugin search and install it. Then open the plugin settings to configure.
+Search for **`homebridge-envisalink-uno`** in the Homebridge plugin search and install it, then open the plugin's settings.
 
 ---
 
 ## Setup
 
-### 1. Find your UNO's IP address
+### 1. Find your UNO's IP address and password
 
-Your EnvisaLink UNO is accessible via a web browser on your local network. Log in at `http://<uno-ip>/` with:
+Your UNO has a web page on your local network. Sign in at `http://<uno-ip>/` with:
 - **Username:** `user`
-- **Password:** your TPI password. On newer UNO devices the default is the **last 6 characters of the device's MAC address** (printed on the label). On older devices it may be `user`.
+- **Password:** your TPI password. On newer UNOs the default is the **last 6 characters of the device's MAC address** (printed on the label). On older ones it may be `user`.
 
-> **Forgot your password?** Log into the [Eyezon Portal](https://www.eyezon.com), select your device, and choose **Manage Device → Reset Device Password**. This resets it back to the MAC address default.
+> **Forgot the password?** Sign in to the [EyezOn portal](https://www.eyezon.com), select your device, and choose **Manage Device → Reset Device Password**. This resets it to the MAC address default.
 
 ### 2. Configure the plugin
 
-Open the plugin settings in Homebridge and enter:
+In the plugin settings, enter:
 
 | Field | Description |
 |-------|-------------|
-| **IP Address** | Local IP address of your EnvisaLink UNO |
-| **Password** | TPI password (same one you use to log into the UNO web interface) |
-| **Alarm PIN** | A valid user code programmed on your alarm panel — used to disarm from HomeKit. Do not use the installer code. |
+| **IP Address** | The UNO's address on your local network |
+| **Password** | The TPI password from step 1 |
+| **Alarm PIN** | A user code programmed on your panel, used to disarm from HomeKit. Do not use the installer code. |
 
-Then click **Discover System** to automatically find all your zones. Review the zone types (contact, motion, smoke, CO), then click **Save Configuration** followed by **Save**.
+Click **Discover System** to read your zones from the UNO. Check the sensor type of each zone (contact, motion, smoke or CO), then click **Save Configuration**, then **Save**.
 
-### 3. Network accessibility
+### 3. Make sure HomeKit can reach the plugin
 
-This plugin runs as a Homebridge child bridge on a dedicated port. For HomeKit to discover it, **that port must be reachable from your iOS device on your local network**.
+The plugin runs as a Homebridge child bridge on its own port, which your iPhone and home hub must be able to reach on your local network.
 
-- The port is shown in Homebridge under the plugin's child bridge settings (the QR code screen)
-- If Homebridge runs in **Docker with bridge networking**, you must explicitly expose this port in your container configuration
-- If Homebridge runs with **macvlan/host networking or natively**, the port is accessible automatically
-- Set the port to a **fixed value** in the child bridge settings — if it changes on every restart, HomeKit will lose the device
+- Find the port in Homebridge under the plugin's child bridge settings (the QR code screen), and set it to a **fixed value**. If it changes on every restart, HomeKit loses the accessories.
+- If Homebridge runs in **Docker with bridge networking**, publish that port in your container configuration. With host or macvlan networking, or a native install, nothing more is needed.
 
 ### 4. HomeKit
 
-After Homebridge restarts, your alarm system will appear in HomeKit as:
-- A **Security System** accessory for arm/disarm/stay/night
-- A **sensor accessory** for each discovered zone
+After Homebridge restarts you will have:
+- A **Security System** accessory to arm and disarm
+- A **sensor** for each zone
 
 ---
 
 ## HomeKit arm modes
 
-| HomeKit mode | UNO command | Behaviour | Notes |
-|---|---|---|---|
-| **Home** | `^08` Stay Arm | Perimeter armed, motion sensors off, entry delay active | — |
-| **Away** | `^09` Away Arm | Fully armed, all sensors active, entry delay active | — |
-| **Night** | `^08` Stay Arm | Same as Home/Stay | See limitation below |
-| **Off** | `^12` Disarm | Disarmed | Requires alarm PIN |
+| HomeKit mode | UNO command | What the panel does |
+|---|---|---|
+| **Home** | `^08` Stay arm | Perimeter armed, interior motion off, entry delay on |
+| **Away** | `^09` Away arm | Everything armed, entry delay on |
+| **Night** | `^08` Stay arm | Same as Home (see below) |
+| **Off** | `^12` Disarm | Disarmed; needs the alarm PIN |
 
-### Night arm limitation
+### Night mode
 
-HomeKit's **Night** mode is intended to mean "Stay with no entry delay" (alarm triggers instantly). The UNO TPI has no command for this — `^08` (Stay) and `^09` (Away) are the only arm commands available locally. The Eyezon app achieves "Arm No Entry (`*9`)" via their cloud service, which is not accessible to local integrations.
+In HomeKit, Night means arming with **no entry delay**, so the alarm sounds as soon as a door opens. The UNO's published TPI commands only include Stay (`^08`) and Away (`^09`), so for now **Night arms the panel in Stay mode**.
 
-The UNO firmware acknowledges `^0A` but it has no effect on the panel. Until EyezOn implements it, **Night and Home map to the same behaviour** (Stay Arm). A feature request has been filed with EyezOn — if you're a UNO customer and want this feature, consider contacting EyezOn/Envisacor support to add weight to the request.
+EyezOn's changelog for UNO firmware 1.1.195 (October 2026) says the TPI now supports zero-entry-delay arming, but the command is not documented yet. Night mode will use it once the command is confirmed: follow [issue #1](https://github.com/carsontwilson/homebridge-envisalink-uno/issues/1).
 
-The UNO correctly reports `ARMED_ZERO_ENTRY_DELAY` status when the panel is in this mode (e.g. set from the physical keypad), and HomeKit will show Night when that state is detected.
+If the panel is armed with no entry delay from its own keypad, HomeKit shows it as Night.
 
-## Supported zone types
+## Zone types
 
 | Type | HomeKit accessory |
 |------|-------------------|
@@ -86,15 +87,25 @@ The UNO correctly reports `ARMED_ZERO_ENTRY_DELAY` status when the panel is in t
 | `smoke` | Smoke Sensor |
 | `co` | Carbon Monoxide Sensor |
 
-Zone types are inferred from zone names during discovery and can be changed manually in the plugin settings.
+Discovery guesses each zone's type from its name; you can change it before saving. Zone names come from the panel and are limited to about 16 characters there. To rename a zone, rename it on the panel and run Discover System again.
 
 ---
 
-## Relationship to the upstream plugin
+## What a healthy log looks like
 
-This plugin is forked from [homebridge-envisalink-ademco](https://github.com/haywirecoder/homebridge-envisalink-ademco) by [@haywirecoder](https://github.com/haywirecoder), which supports Honeywell/Ademco Vista panels via the EnvisaLink 2DS/3/4. That plugin is excellent — if you have an Ademco panel and a standard EnvisaLink, use it instead.
+```
+[EnvisaLink UNO] Connected to EnvisaLink UNO at 192.168.1.50 (firmware 01.01.198)
+```
 
-This fork exists because the UNO uses a different TPI protocol, different status codes, and a built-in HTTP interface that enables auto-discovery. Those differences are significant enough to warrant a separate plugin.
+After that, the plugin checks the connection every minute. If the UNO goes quiet for three minutes, or doesn't confirm a disarm within five seconds, the plugin reconnects. An unconfirmed disarm also shows as a fault on the Security System in the Home app, so a disarm that didn't reach the panel can't go unnoticed. Problems the panel reports (for example AC power failure or a low wireless battery) appear in the log as warnings.
+
+Turn on Homebridge debug mode to see every message exchanged with the UNO.
+
+---
+
+## Background
+
+This is a new plugin written for the UNO. It is not a copy of the EVL-3/4 plugins. The UNO uses different TPI commands and status codes, and has a web page the plugin can read zones from, so it needs its own implementation. The protocol notes in [doc/UNO-PROTOCOL.md](doc/UNO-PROTOCOL.md) are based on the [pyenvisalink](https://github.com/ufodone/pyenvisalink) UNO client and on testing with a real UNO. Thanks to [@haywirecoder](https://github.com/haywirecoder), whose [homebridge-envisalink-ademco](https://github.com/haywirecoder/homebridge-envisalink-ademco) was the starting point for that research.
 
 ---
 
@@ -102,22 +113,14 @@ This fork exists because the UNO uses a different TPI protocol, different status
 
 ```bash
 npm install
+npm run lint
 npm run build
 ```
 
-See [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md) for design notes and UNO protocol details.
-
----
-
-## Security — no credentials in source
-
-**Never commit real credentials.** The pre-commit hook will block you if you try.
-
-- Real values (IP, password, PIN) go in `.env` — which is gitignored
-- Use `.env.example` as a template with placeholder values only
+See [doc/ARCHITECTURE.md](doc/ARCHITECTURE.md) for how the plugin is put together.
 
 ---
 
 ## License
 
-MIT
+[MIT](LICENSE)

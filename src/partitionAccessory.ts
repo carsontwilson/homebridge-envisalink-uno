@@ -1,12 +1,15 @@
 import type {
+  API,
   CharacteristicValue,
   Logger,
   PlatformAccessory,
   Service,
 } from 'homebridge';
-import type { EnvisalinkUnoPlatform } from './platform.js';
-import type { UnoClient, PartitionUpdate, UnconfirmedCommand } from './unoClient.js';
+import type { PartitionUpdate, UnoClient } from './unoClient.js';
 
+const PARTITION = 1;
+
+/** The alarm partition as a HomeKit Security System. */
 export class PartitionAccessory {
   private readonly service: Service;
   private currentState: CharacteristicValue;
@@ -14,22 +17,22 @@ export class PartitionAccessory {
   private statusFault: CharacteristicValue;
 
   constructor(
-    private readonly platform: EnvisalinkUnoPlatform,
-    private readonly accessory: PlatformAccessory,
+    private readonly api: API,
+    accessory: PlatformAccessory,
     private readonly client: UnoClient,
     private readonly pin: string,
     private readonly log: Logger,
   ) {
-    const { Characteristic, Service } = this.platform.api.hap;
+    const { Characteristic, Service } = this.api.hap;
 
     this.currentState = Characteristic.SecuritySystemCurrentState.DISARMED;
     this.targetState = Characteristic.SecuritySystemTargetState.DISARM;
     this.statusFault = Characteristic.StatusFault.NO_FAULT;
 
     accessory.getService(Service.AccessoryInformation)
-      ?.setCharacteristic(Characteristic.Manufacturer, 'Eyezon')
+      ?.setCharacteristic(Characteristic.Manufacturer, 'EyezOn')
       .setCharacteristic(Characteristic.Model, 'EnvisaLink UNO')
-      .setCharacteristic(Characteristic.SerialNumber, 'UNO-1');
+      .setCharacteristic(Characteristic.SerialNumber, `partition-${PARTITION}`);
 
     this.service = accessory.getService(Service.SecuritySystem)
       ?? accessory.addService(Service.SecuritySystem);
@@ -39,133 +42,143 @@ export class PartitionAccessory {
 
     this.service.getCharacteristic(Characteristic.SecuritySystemTargetState)
       .onGet(() => this.targetState)
-      .onSet((value) => this.handleTargetStateSet(value));
+      .onSet((value) => this.setTargetState(value));
 
     this.service.getCharacteristic(Characteristic.StatusFault)
       .onGet(() => this.statusFault);
 
-    this.client.on('partitionUpdate', (update: PartitionUpdate) => {
-      if (update.partition !== 1) return;
-      this.handlePartitionUpdate(update);
+    client.on('partitionUpdate', (update) => {
+      if (update.partition === PARTITION) {
+        this.handlePartitionUpdate(update);
+      }
     });
 
-    this.client.on('commandUnconfirmed', (info: UnconfirmedCommand) => {
-      if (info.partition !== 1) return;
-      this.handleCommandUnconfirmed(info);
+    client.on('commandUnconfirmed', (info) => {
+      if (info.partition === PARTITION) {
+        this.handleCommandUnconfirmed(info.command);
+      }
     });
   }
 
   private handlePartitionUpdate(update: PartitionUpdate): void {
-    const { Characteristic } = this.platform.api.hap;
-    const C = Characteristic.SecuritySystemCurrentState;
-    const T = Characteristic.SecuritySystemTargetState;
+    const { Characteristic } = this.api.hap;
+    const Current = Characteristic.SecuritySystemCurrentState;
+    const Target = Characteristic.SecuritySystemTargetState;
 
-    let current: CharacteristicValue = C.DISARMED;
-    let target: CharacteristicValue = T.DISARM;
+    let current: CharacteristicValue;
+    let target: CharacteristicValue;
 
     switch (update.status) {
-      case 'READY':
-      case 'READY_BYPASS':
-      case 'NOT_READY':
-        current = C.DISARMED;
-        target = T.DISARM;
-        break;
       case 'ARMED_STAY':
-        current = C.STAY_ARM;
-        target = T.STAY_ARM;
+        current = Current.STAY_ARM;
+        target = Target.STAY_ARM;
         break;
       case 'ARMED_AWAY':
       case 'ARMED_MAX':
-        current = C.AWAY_ARM;
-        target = T.AWAY_ARM;
+        current = Current.AWAY_ARM;
+        target = Target.AWAY_ARM;
         break;
       case 'ARMED_ZERO_ENTRY_DELAY':
-        current = C.NIGHT_ARM;
-        target = T.NIGHT_ARM;
+        current = Current.NIGHT_ARM;
+        target = Target.NIGHT_ARM;
         break;
       case 'IN_ALARM':
-        current = C.ALARM_TRIGGERED;
-        // Keep last target state during alarm
+        current = Current.ALARM_TRIGGERED;
         target = this.targetState;
         break;
       case 'EXIT_DELAY':
       case 'ENTRY_DELAY':
-        // Transitioning — keep current as disarmed, preserve target
-        current = C.DISARMED;
+        // Arming or about to alarm: HomeKit has no state for these, so keep the
+        // current state and the target the user asked for.
+        current = this.currentState;
         target = this.targetState;
         break;
+      default:
+        // READY, READY_BYPASS, NOT_READY and anything unrecognised: disarmed.
+        current = Current.DISARMED;
+        target = Target.DISARM;
     }
 
-    this.log.debug(`Partition status: ${update.status} → current=${current} target=${target}`);
+    this.log.debug(`Partition status ${update.status}: current=${current} target=${target}`);
 
     if (current !== this.currentState) {
       this.currentState = current;
-      this.service.updateCharacteristic(Characteristic.SecuritySystemCurrentState, current);
+      this.service.updateCharacteristic(Current, current);
     }
-
     if (target !== this.targetState) {
       this.targetState = target;
-      this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, target);
+      this.service.updateCharacteristic(Target, target);
     }
-
     if (this.statusFault !== Characteristic.StatusFault.NO_FAULT) {
       this.statusFault = Characteristic.StatusFault.NO_FAULT;
       this.service.updateCharacteristic(Characteristic.StatusFault, this.statusFault);
     }
   }
 
-  private handleCommandUnconfirmed(info: UnconfirmedCommand): void {
-    const { Characteristic } = this.platform.api.hap;
-    this.log.error(
-      `${info.command} on partition ${info.partition} was not confirmed by the panel — ` +
-      'flagging a HomeKit fault so it is visible outside the logs.',
-    );
+  /**
+   * The panel never confirmed a command. Show a fault in the Home app and put
+   * the target back to the real state instead of leaving it on a change that
+   * never happened.
+   */
+  private handleCommandUnconfirmed(command: string): void {
+    const { Characteristic } = this.api.hap;
+    this.log.error(`The panel did not confirm "${command}": showing a fault in the Home app`);
 
     this.statusFault = Characteristic.StatusFault.GENERAL_FAULT;
     this.service.updateCharacteristic(Characteristic.StatusFault, this.statusFault);
 
-    // The set already committed optimistically in handleTargetStateSet — snap it
-    // back to match reality instead of leaving HomeKit showing a change that
-    // never happened.
-    const revertedTarget = this.targetForCurrentState(this.currentState);
-    if (revertedTarget !== this.targetState) {
-      this.targetState = revertedTarget;
-      this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, revertedTarget);
+    const target = this.targetForCurrentState();
+    if (target !== this.targetState) {
+      this.targetState = target;
+      this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, target);
     }
   }
 
-  private targetForCurrentState(current: CharacteristicValue): CharacteristicValue {
-    const { Characteristic } = this.platform.api.hap;
-    const C = Characteristic.SecuritySystemCurrentState;
-    const T = Characteristic.SecuritySystemTargetState;
-
-    switch (current) {
-      case C.STAY_ARM: return T.STAY_ARM;
-      case C.AWAY_ARM: return T.AWAY_ARM;
-      case C.NIGHT_ARM: return T.NIGHT_ARM;
-      default: return T.DISARM;
+  private targetForCurrentState(): CharacteristicValue {
+    const Current = this.api.hap.Characteristic.SecuritySystemCurrentState;
+    const Target = this.api.hap.Characteristic.SecuritySystemTargetState;
+    switch (this.currentState) {
+      case Current.STAY_ARM: return Target.STAY_ARM;
+      case Current.AWAY_ARM: return Target.AWAY_ARM;
+      case Current.NIGHT_ARM: return Target.NIGHT_ARM;
+      default: return Target.DISARM;
     }
   }
 
-  private handleTargetStateSet(value: CharacteristicValue): void {
-    const T = this.platform.api.hap.Characteristic.SecuritySystemTargetState;
-    this.log.info(`Arm command: ${value}`);
+  private setTargetState(value: CharacteristicValue): void {
+    const { HapStatusError, HAPStatus } = this.api.hap;
+    const Target = this.api.hap.Characteristic.SecuritySystemTargetState;
 
+    let sent: boolean;
     switch (value) {
-      case T.STAY_ARM:
-        this.client.sendStayArm();
+      case Target.STAY_ARM:
+        this.log.info('HomeKit requested: arm Home (Stay)');
+        sent = this.client.sendStayArm(PARTITION);
         break;
-      case T.AWAY_ARM:
-        this.client.sendAwayArm();
+      case Target.AWAY_ARM:
+        this.log.info('HomeKit requested: arm Away');
+        sent = this.client.sendAwayArm(PARTITION);
         break;
-      case T.NIGHT_ARM:
-        this.client.sendNightArm();
+      case Target.NIGHT_ARM:
+        this.log.info('HomeKit requested: arm Night (sent as Stay)');
+        sent = this.client.sendNightArm(PARTITION);
         break;
-      case T.DISARM:
-        this.client.sendDisarm(this.pin);
+      case Target.DISARM:
+        this.log.info('HomeKit requested: disarm');
+        if (!this.pin) {
+          this.log.error('Cannot disarm: no alarm PIN configured');
+          throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST);
+        }
+        sent = this.client.sendDisarm(this.pin, PARTITION);
         break;
+      default:
+        throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST);
     }
 
+    if (!sent) {
+      // Not connected to the UNO: the Home app shows "No Response".
+      throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    }
     this.targetState = value;
   }
 }

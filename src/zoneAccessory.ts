@@ -1,106 +1,91 @@
 import type {
+  API,
+  Characteristic,
+  CharacteristicValue,
+  HAP,
   Logger,
   PlatformAccessory,
   Service,
+  WithUUID,
 } from 'homebridge';
-import type { EnvisalinkUnoPlatform } from './platform.js';
-import type { UnoClient, ZoneUpdate } from './unoClient.js';
+import type { UnoClient } from './unoClient.js';
 import type { ZoneConfig } from './unoProtocol.js';
 
+type SensorService =
+  | HAP['Service']['ContactSensor']
+  | HAP['Service']['MotionSensor']
+  | HAP['Service']['SmokeSensor']
+  | HAP['Service']['CarbonMonoxideSensor'];
+type SensorCharacteristic = WithUUID<new () => Characteristic>;
+
+/** One alarm zone as a HomeKit contact, motion, smoke or carbon monoxide sensor. */
 export class ZoneAccessory {
   private readonly service: Service;
+  private readonly characteristic: SensorCharacteristic;
 
   constructor(
-    private readonly platform: EnvisalinkUnoPlatform,
-    private readonly accessory: PlatformAccessory,
+    private readonly api: API,
+    accessory: PlatformAccessory,
     private readonly client: UnoClient,
     private readonly zone: ZoneConfig,
     private readonly log: Logger,
   ) {
-    const { Characteristic, Service } = this.platform.api.hap;
+    const { Characteristic, Service } = this.api.hap;
 
     accessory.getService(Service.AccessoryInformation)
-      ?.setCharacteristic(Characteristic.Manufacturer, 'Eyezon')
+      ?.setCharacteristic(Characteristic.Manufacturer, 'EyezOn')
       .setCharacteristic(Characteristic.Model, 'EnvisaLink UNO Zone')
       .setCharacteristic(Characteristic.SerialNumber, `zone-${zone.zoneNumber}`);
 
-    this.service = this.getOrAddService();
+    const [serviceType, characteristic] = this.serviceForSensorType();
+    this.characteristic = characteristic;
+    this.service = accessory.getService(serviceType)
+      ?? accessory.addService(serviceType, zone.name);
 
-    this.client.on('zoneUpdate', (update: ZoneUpdate) => {
-      if (update.zoneNumber !== zone.zoneNumber) return;
-      this.handleZoneUpdate(update.faulted);
+    this.service.getCharacteristic(characteristic)
+      .onGet(() => this.toHomeKit(this.client.isZoneFaulted(zone.zoneNumber)));
+
+    client.on('zoneUpdate', (update) => {
+      if (update.zoneNumber !== zone.zoneNumber) {
+        return;
+      }
+      this.log.debug(`Zone ${zone.zoneNumber} (${zone.name}): ${update.faulted ? 'faulted' : 'restored'}`);
+      this.service.updateCharacteristic(this.characteristic, this.toHomeKit(update.faulted));
     });
   }
 
-  private getOrAddService(): Service {
-    const { Service } = this.platform.api.hap;
-    const { Characteristic } = this.platform.api.hap;
-
+  private serviceForSensorType(): [SensorService, SensorCharacteristic] {
+    const { Characteristic, Service } = this.api.hap;
     switch (this.zone.sensorType) {
-      case 'motion': {
-        const svc = this.accessory.getService(Service.MotionSensor)
-          ?? this.accessory.addService(Service.MotionSensor, this.zone.name);
-        svc.getCharacteristic(Characteristic.MotionDetected).onGet(() => false);
-        return svc;
-      }
-      case 'smoke': {
-        const svc = this.accessory.getService(Service.SmokeSensor)
-          ?? this.accessory.addService(Service.SmokeSensor, this.zone.name);
-        svc.getCharacteristic(Characteristic.SmokeDetected).onGet(
-          () => Characteristic.SmokeDetected.SMOKE_NOT_DETECTED,
-        );
-        return svc;
-      }
-      case 'co': {
-        const svc = this.accessory.getService(Service.CarbonMonoxideSensor)
-          ?? this.accessory.addService(Service.CarbonMonoxideSensor, this.zone.name);
-        svc.getCharacteristic(Characteristic.CarbonMonoxideDetected).onGet(
-          () => Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL,
-        );
-        return svc;
-      }
-      default: {
-        const svc = this.accessory.getService(Service.ContactSensor)
-          ?? this.accessory.addService(Service.ContactSensor, this.zone.name);
-        svc.getCharacteristic(Characteristic.ContactSensorState).onGet(
-          () => Characteristic.ContactSensorState.CONTACT_DETECTED,
-        );
-        return svc;
-      }
+      case 'motion':
+        return [Service.MotionSensor, Characteristic.MotionDetected];
+      case 'smoke':
+        return [Service.SmokeSensor, Characteristic.SmokeDetected];
+      case 'co':
+        return [Service.CarbonMonoxideSensor, Characteristic.CarbonMonoxideDetected];
+      default:
+        return [Service.ContactSensor, Characteristic.ContactSensorState];
     }
   }
 
-  private handleZoneUpdate(faulted: boolean): void {
-    const { Characteristic } = this.platform.api.hap;
-    this.log.debug(`Zone ${this.zone.zoneNumber} (${this.zone.name}): ${faulted ? 'FAULTED' : 'RESTORED'}`);
-
+  /** A faulted zone means: door open, motion detected, smoke or CO detected. */
+  private toHomeKit(faulted: boolean): CharacteristicValue {
+    const { Characteristic } = this.api.hap;
     switch (this.zone.sensorType) {
       case 'motion':
-        this.service.updateCharacteristic(Characteristic.MotionDetected, faulted);
-        break;
+        return faulted;
       case 'smoke':
-        this.service.updateCharacteristic(
-          Characteristic.SmokeDetected,
-          faulted
-            ? Characteristic.SmokeDetected.SMOKE_DETECTED
-            : Characteristic.SmokeDetected.SMOKE_NOT_DETECTED,
-        );
-        break;
+        return faulted
+          ? Characteristic.SmokeDetected.SMOKE_DETECTED
+          : Characteristic.SmokeDetected.SMOKE_NOT_DETECTED;
       case 'co':
-        this.service.updateCharacteristic(
-          Characteristic.CarbonMonoxideDetected,
-          faulted
-            ? Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL
-            : Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL,
-        );
-        break;
+        return faulted
+          ? Characteristic.CarbonMonoxideDetected.CO_LEVELS_ABNORMAL
+          : Characteristic.CarbonMonoxideDetected.CO_LEVELS_NORMAL;
       default:
-        this.service.updateCharacteristic(
-          Characteristic.ContactSensorState,
-          faulted
-            ? Characteristic.ContactSensorState.CONTACT_NOT_DETECTED
-            : Characteristic.ContactSensorState.CONTACT_DETECTED,
-        );
+        return faulted
+          ? Characteristic.ContactSensorState.CONTACT_NOT_DETECTED
+          : Characteristic.ContactSensorState.CONTACT_DETECTED;
     }
   }
 }

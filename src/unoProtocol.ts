@@ -1,6 +1,7 @@
-// UNO TPI protocol constants — firmware 1.0.124+
-// Source: doc/UNO-PROTOCOL.md, ufodone/pyenvisalink
+// EnvisaLink UNO TPI protocol constants (UNO firmware 1.0.124 and later).
+// See doc/UNO-PROTOCOL.md for the full reference.
 
+/** `%02` partition status codes. These differ from the EVL-3/4 table. */
 export const PARTITION_STATUS: Record<number, string> = {
   0x00: 'NOT_USED',
   0x01: 'READY',
@@ -15,67 +16,51 @@ export const PARTITION_STATUS: Record<number, string> = {
   0x11: 'IN_ALARM',
 };
 
-// TPI commands (sent as "^XX,<args>\n")
+/** Commands, sent framed as `^CC,<data>$` (the comma is required even with no data). */
 export const CMD = {
-  STAY_ARM:          '^08',
-  AWAY_ARM:          '^09',
-  NIGHT_ARM:         '^0A',
-  DISARM:            '^12',
-  BYPASS_ZONE:       '^04',
-  UNBYPASS_ZONE:     '^05',
-  INITIAL_STATE:     '^0C',
-  HOST_INFO:         '^0D',
-  PANIC:             '^11',
+  STAY_ARM: '^08',
+  AWAY_ARM: '^09',
+  DISARM: '^12',
+  HOST_INFO: '^0D',
 } as const;
 
-// TPI message codes (received as "%XX,<data>$")
-export const MSG = {
-  ZONE_STATE:        '%01',
-  PARTITION_STATE:   '%02',
-  KEYPAD_UPDATE:     '%00',
-  ZONE_BYPASS:       '%04',
-  HOST_INFO:         '%05',
-  TROUBLE_STATE:     '%06',
-} as const;
+/** Result codes in a command response `^CC,RR$`. */
+export const COMMAND_RESULT: Record<string, string> = {
+  '00': 'command accepted',
+  '01': 'receive buffer overrun (another command was still being processed)',
+  '02': 'unknown command',
+  '03': 'syntax error',
+  '04': 'receive buffer overflow',
+  '05': 'receive state machine timeout',
+  '06': 'command could not be completed (e.g. the partition is already armed)',
+};
 
-export type PartitionStatusName = typeof PARTITION_STATUS[keyof typeof PARTITION_STATUS];
+/** `%06` partition trouble byte, bit by bit (bit 0 first). */
+export const TROUBLE_BITS: readonly string[] = [
+  'service required',
+  'AC power failure',
+  'wireless device low battery',
+  'server offline',
+  'zone trouble',
+  'system battery overcurrent',
+  'system bell fault',
+  'wireless device faulted',
+];
 
-export interface DiscoveredZone {
-  zoneNumber: number;
-  name: string;
-  state: 'OPEN' | 'CLOSED';
-  sensorType: 'contact' | 'motion' | 'smoke' | 'co';
-}
-
-export interface DiscoveredSystem {
-  partitionName: string;
-  zones: DiscoveredZone[];
-}
+export type SensorType = 'contact' | 'motion' | 'smoke' | 'co';
 
 export interface ZoneConfig {
   zoneNumber: number;
   name: string;
-  sensorType: 'contact' | 'motion' | 'smoke' | 'co';
+  sensorType: SensorType;
 }
 
 export interface PluginConfig {
   platform: string;
   name: string;
-  host: string;
-  password: string;
-  pin: string;
+  host?: string;
+  password?: string;
+  pin?: string;
   partitionName?: string;
-  zones: ZoneConfig[];
+  zones?: ZoneConfig[];
 }
-
-// Trouble byte bitmask (per partition, from %06)
-export const TROUBLE_BITS: Record<number, string> = {
-  0: 'service_required',
-  1: 'ac_failure',
-  2: 'wireless_device_low_battery',
-  3: 'server_offline',
-  4: 'zone_trouble',
-  5: 'system_battery_overcurrent',
-  6: 'system_bell_fault',
-  7: 'wireless_device_faulted',
-};

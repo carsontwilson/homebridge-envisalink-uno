@@ -9,3 +9,4 @@ homebridge-ui/server.js.map
 config.json
 *.local.json
 .DS_Store
+.vscode/

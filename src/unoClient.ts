@@ -1,7 +1,8 @@
-import net from 'net';
-import { EventEmitter } from 'events';
+import net from 'node:net';
+import { EventEmitter } from 'node:events';
 import type { Logger } from 'homebridge';
-import { CMD, MSG, PARTITION_STATUS } from './unoProtocol.js';
+import { CMD, COMMAND_RESULT, PARTITION_STATUS, TROUBLE_BITS } from './unoProtocol.js';
+import { TPI_PORT } from './settings.js';
 
 export interface ZoneUpdate {
   zoneNumber: number;
@@ -14,301 +15,345 @@ export interface PartitionUpdate {
   statusCode: number;
 }
 
-export interface TroubleUpdate {
-  partition: number;
-  troubles: string[];
-}
-
-export interface HostInfo {
-  mac: string;
-  firmware: string;
-}
-
 export interface UnconfirmedCommand {
   command: string;
   partition: number;
 }
 
-export declare interface UnoClient {
-  on(event: 'zoneUpdate', listener: (update: ZoneUpdate) => void): this;
-  on(event: 'partitionUpdate', listener: (update: PartitionUpdate) => void): this;
-  on(event: 'troubleUpdate', listener: (update: TroubleUpdate) => void): this;
-  on(event: 'hostInfo', listener: (info: HostInfo) => void): this;
-  on(event: 'connected', listener: () => void): this;
-  on(event: 'disconnected', listener: () => void): this;
-  on(event: 'commandUnconfirmed', listener: (info: UnconfirmedCommand) => void): this;
+interface UnoClientEvents {
+  zoneUpdate: [ZoneUpdate];
+  partitionUpdate: [PartitionUpdate];
+  commandUnconfirmed: [UnconfirmedCommand];
 }
 
-export class UnoClient extends EventEmitter {
+const MAX_ZONES = 128;
+const MAX_PARTITIONS = 8;
+const HEARTBEAT_INTERVAL_MS = 60_000;
+const HEARTBEAT_TIMEOUT_MS = 180_000;
+const RECONNECT_DELAY_MS = 10_000;
+const DISARM_CONFIRM_MS = 5_000;
+
+/**
+ * A single persistent TPI connection to an EnvisaLink UNO.
+ *
+ * The UNO pushes zone (`%01`) and partition (`%02`) state; commands are sent as
+ * `^CC,<data>$` and answered with `^CC,<result>$`. See doc/UNO-PROTOCOL.md.
+ */
+export class UnoClient extends EventEmitter<UnoClientEvents> {
   private socket: net.Socket | null = null;
   private buffer = '';
-  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private heartbeatTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private disarmConfirmTimer: NodeJS.Timeout | null = null;
   private lastMessageAt = 0;
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private disarmConfirmTimer: ReturnType<typeof setTimeout> | null = null;
   private lastPartitionUpdateAt = 0;
+  private loggedIn = false;
+  private announced = false;
   private destroyed = false;
 
-  // Track last known zone states so we can diff on each %01
-  private zoneStates: boolean[] = new Array(128).fill(false);
+  /** Last known state of each zone; `%01` reports are diffed against this. */
+  private readonly zoneFaulted: boolean[] = new Array<boolean>(MAX_ZONES).fill(false);
+  /** Last reported troubles per partition, so each change is logged once. */
+  private readonly partitionTroubles: string[] = new Array<string>(MAX_PARTITIONS).fill('');
 
   constructor(
     private readonly host: string,
-    private readonly port: number = 4025,
     private readonly password: string,
     private readonly log: Logger,
   ) {
     super();
-    this.setMaxListeners(150); // one listener per zone/partition accessory
+    this.setMaxListeners(MAX_ZONES + 10); // one listener per zone accessory, plus the partition
   }
 
   connect(): void {
-    if (this.destroyed) return;
-    this.log.debug(`Connecting to ${this.host}:${this.port}`);
+    if (this.destroyed) {
+      return;
+    }
+    this.log.debug(`Connecting to ${this.host}:${TPI_PORT}`);
+    this.loggedIn = false;
+    this.announced = false;
+    this.buffer = '';
 
-    this.socket = new net.Socket();
-    this.socket.setEncoding('utf8');
+    const socket = new net.Socket();
+    this.socket = socket;
+    socket.setEncoding('utf8');
 
-    this.socket.on('data', (data: string) => {
+    socket.on('data', (data: string) => {
       this.lastMessageAt = Date.now();
       this.buffer += data;
       this.processBuffer();
     });
 
-    this.socket.on('close', () => {
-      this.log.warn('TPI connection closed');
+    socket.on('close', () => {
       this.stopHeartbeat();
-      this.emit('disconnected');
+      if (this.destroyed) {
+        return; // Homebridge is shutting down
+      }
+      this.log.warn('TPI connection closed');
       this.scheduleReconnect();
     });
 
-    this.socket.on('error', (err) => {
+    socket.on('error', (err) => {
       this.log.error(`TPI socket error: ${err.message}`);
     });
 
-    this.socket.connect(this.port, this.host);
+    socket.connect(TPI_PORT, this.host);
   }
 
   destroy(): void {
     this.destroyed = true;
     this.stopHeartbeat();
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    if (this.disarmConfirmTimer) clearTimeout(this.disarmConfirmTimer);
+    this.clearTimer(this.reconnectTimer);
+    this.clearTimer(this.disarmConfirmTimer);
     this.socket?.destroy();
   }
 
-  sendStayArm(partition = 1): void {
-    this.send(`${CMD.STAY_ARM},${partition}`);
+  isZoneFaulted(zoneNumber: number): boolean {
+    return this.zoneFaulted[zoneNumber - 1] ?? false;
   }
 
-  sendAwayArm(partition = 1): void {
-    this.send(`${CMD.AWAY_ARM},${partition}`);
+  /** Returns false if the command could not be sent. */
+  sendStayArm(partition = 1): boolean {
+    return this.send(`${CMD.STAY_ARM},${partition}`);
   }
 
-  sendNightArm(partition = 1): void {
-    // ^0A is acknowledged by UNO firmware but has no effect — map to Stay arm
-    this.send(`${CMD.STAY_ARM},${partition}`);
+  /** Returns false if the command could not be sent. */
+  sendAwayArm(partition = 1): boolean {
+    return this.send(`${CMD.AWAY_ARM},${partition}`);
   }
 
-  sendDisarm(pin: string, partition = 1): void {
+  /**
+   * The UNO TPI has no documented command for arming with zero entry delay
+   * (`^0A` is acknowledged but has no effect), so Night arms in Stay mode.
+   * Returns false if the command could not be sent.
+   */
+  sendNightArm(partition = 1): boolean {
+    return this.send(`${CMD.STAY_ARM},${partition}`);
+  }
+
+  /** Returns false if the command could not be sent. */
+  sendDisarm(pin: string, partition = 1): boolean {
     const sent = this.send(`${CMD.DISARM},${partition},${pin}`, `${CMD.DISARM},${partition},****`);
-    if (sent) this.awaitDisarmConfirmation(partition);
+    if (sent) {
+      this.awaitDisarmConfirmation(partition);
+    }
+    return sent;
   }
 
   /**
    * Writing to a half-open socket succeeds silently, so a send is not proof the
-   * panel got the command. Expect a %02 partition update to follow; if none
-   * arrives, surface it rather than leaving the caller to assume success.
+   * panel got the command. Expect a `%02` partition update to follow; if none
+   * arrives, report it and rebuild the connection.
    */
   private awaitDisarmConfirmation(partition: number): void {
-    if (this.disarmConfirmTimer) clearTimeout(this.disarmConfirmTimer);
+    this.clearTimer(this.disarmConfirmTimer);
     const sentAt = Date.now();
     this.disarmConfirmTimer = setTimeout(() => {
       this.disarmConfirmTimer = null;
-      if (this.lastPartitionUpdateAt > sentAt) return;
+      if (this.lastPartitionUpdateAt > sentAt) {
+        return;
+      }
       this.log.error(
-        `Disarm sent to partition ${partition} but the panel did not confirm — ` +
-        'the command may not have reached it. Verify at the keypad.',
+        `Disarm sent to partition ${partition} but the panel did not confirm. ` +
+        'The command may not have reached it: check the keypad.',
       );
-      this.emit('commandUnconfirmed', { command: 'disarm', partition } satisfies UnconfirmedCommand);
-      // No state change came back, so treat the link as suspect and rebuild it.
+      this.emit('commandUnconfirmed', { command: 'disarm', partition });
       this.socket?.destroy();
-    }, 5_000);
+    }, DISARM_CONFIRM_MS);
   }
 
-  /** Returns false if the command could not be written. */
-  private send(cmd: string, logAs?: string): boolean {
-    if (!this.socket || this.socket.destroyed) {
-      this.log.warn(`Cannot send command — not connected: ${logAs ?? cmd}`);
+  private send(command: string, logAs?: string): boolean {
+    if (!this.socket || this.socket.destroyed || !this.loggedIn) {
+      this.log.warn(`Cannot send ${logAs ?? command}: not connected to the UNO`);
       return false;
     }
-    // TPI frames are ^CC,data$ — the comma is required even when there is no
-    // data. Without it the UNO answers ^00,03 (syntax error), e.g. for ^0D.
-    const frame = cmd.includes(',') ? cmd : `${cmd},`;
+    // A frame is ^CC,<data>$. The comma is required even when there is no data;
+    // without it the UNO answers ^00,03 (syntax error).
+    const frame = command.includes(',') ? command : `${command},`;
     this.log.debug(`TPI send: ${logAs ?? frame}`);
-    this.socket.write(frame + '$\n');
+    this.socket.write(`${frame}$\n`);
     return true;
   }
 
   private processBuffer(): void {
-    // The UNO sends multiple messages on a single line separated by ",,"
-    // e.g. "OK,,%01,<data>$,,%02,<data>$,,..."
-    // We also get standalone lines like "Login:,,"
     const lines = this.buffer.split('\n');
     this.buffer = lines.pop() ?? '';
-
     for (const line of lines) {
       this.handleLine(line.trim());
     }
   }
 
   private handleLine(line: string): void {
-    if (!line) return;
+    if (!line) {
+      return;
+    }
     this.log.debug(`TPI recv: ${line}`);
 
     if (line.startsWith('Login:')) {
-      this.log.debug('Sending password');
-      // Send password directly without going through send() to avoid logging it
-      if (this.socket && !this.socket.destroyed) {
-        this.socket.write(this.password + '\n');
-      }
+      // Written directly so the password never reaches the log.
+      this.socket?.write(`${this.password}\n`);
       return;
     }
 
-    // Split on ",," to get individual messages from bundled responses
-    const segments = line.split(',,');
-    for (const segment of segments) {
+    // The UNO bundles several messages on one line, separated by ",,",
+    // e.g. "OK,,%01,<data>$,,%02,<data>$,,".
+    for (const segment of line.split(',,')) {
       this.handleSegment(segment.trim());
     }
   }
 
   private handleSegment(segment: string): void {
-    if (!segment) return;
-
-    // Strip trailing "$"
-    const clean = segment.endsWith('$') ? segment.slice(0, -1) : segment;
-
-    if (clean.startsWith('%01,')) {
-      this.parseZoneState(clean.slice(4));
-    } else if (clean.startsWith('%02,')) {
-      this.parsePartitionState(clean.slice(4));
-    } else if (clean.startsWith('%05,')) {
-      this.parseHostInfo(clean.slice(4));
-    } else if (clean.startsWith('%06,')) {
-      this.parseTroubleState(clean.slice(4));
-    } else if (clean.startsWith('^0C') || clean.startsWith('^0D')) {
-      // UNO acknowledges its own push messages — ignore
-    } else if (clean.startsWith('FAILED')) {
-      this.log.error('TPI login failed — check password');
-    } else if (clean.startsWith('OK')) {
-      this.log.debug('TPI login OK');
-      this.startHeartbeat();
-      this.emit('connected');
+    if (!segment) {
+      return;
     }
+    const message = segment.endsWith('$') ? segment.slice(0, -1) : segment;
+    const code = message.slice(0, 3);
+    const data = message.slice(4);
+
+    switch (code) {
+      case '%01':
+        this.parseZoneState(data);
+        return;
+      case '%02':
+        this.parsePartitionState(data);
+        return;
+      case '%05':
+        this.parseHostInfo(data);
+        return;
+      case '%06':
+        this.parseTroubleState(data);
+        return;
+    }
+
+    if (message.startsWith('^')) {
+      this.handleCommandResult(code, data);
+    } else if (message.startsWith('FAILED')) {
+      this.log.error('TPI login failed: check the password in the plugin settings');
+    } else if (message.startsWith('OK')) {
+      this.loggedIn = true;
+      this.startHeartbeat();
+    }
+    // Other messages (e.g. %00 keypad updates, %04 bypass state) carry nothing we use.
   }
 
+  /** `^CC,RR` — the result of a command we sent. Anything but 00 is a failure. */
+  private handleCommandResult(command: string, result: string): void {
+    if (result === '00') {
+      return;
+    }
+    const meaning = COMMAND_RESULT[result] ?? 'unknown result';
+    this.log.warn(`The UNO rejected command ${command}: ${meaning} (${result})`);
+  }
+
+  /** `%01`: a bitfield of up to 128 zones, 16 bytes as hex; bit set = zone faulted. */
   private parseZoneState(data: string): void {
-    // %01 data: hex-encoded packed bitfield, one bit per zone (up to 128 zones = 32 hex chars = 16 bytes)
-    // bit N set = zone N+1 is faulted
-    for (let byteIdx = 0; byteIdx < Math.min(data.length / 2, 16); byteIdx++) {
-      const byteVal = parseInt(data.substr(byteIdx * 2, 2), 16);
-      if (isNaN(byteVal)) continue;
-
+    const bytes = Math.min(data.length / 2, MAX_ZONES / 8);
+    for (let byteIndex = 0; byteIndex < bytes; byteIndex++) {
+      const byte = parseInt(data.slice(byteIndex * 2, byteIndex * 2 + 2), 16);
+      if (Number.isNaN(byte)) {
+        continue;
+      }
       for (let bit = 0; bit < 8; bit++) {
-        const zoneNumber = byteIdx * 8 + bit + 1;
-        const faulted = (byteVal & (1 << bit)) !== 0;
-        const previous = this.zoneStates[zoneNumber - 1];
-
-        if (faulted !== previous) {
-          this.zoneStates[zoneNumber - 1] = faulted;
-          this.emit('zoneUpdate', { zoneNumber, faulted } satisfies ZoneUpdate);
+        const zoneNumber = byteIndex * 8 + bit + 1;
+        const faulted = (byte & (1 << bit)) !== 0;
+        if (faulted !== this.zoneFaulted[zoneNumber - 1]) {
+          this.zoneFaulted[zoneNumber - 1] = faulted;
+          this.emit('zoneUpdate', { zoneNumber, faulted });
         }
       }
     }
   }
 
+  /** `%02`: one status byte (hex) per partition slot, 8 slots. */
   private parsePartitionState(data: string): void {
     this.lastPartitionUpdateAt = Date.now();
-    // %02 data: 16 hex chars = 8 bytes, one per partition slot
-    // Parse each byte as HEX (critical — the original plugin got this wrong)
-    for (let i = 0; i < 8; i++) {
-      const hex = data.substr(i * 2, 2);
-      const code = parseInt(hex, 16);
-      if (isNaN(code) || code === 0x00) continue;
-
-      const status = PARTITION_STATUS[code] ?? `UNKNOWN_${hex}`;
-      this.emit('partitionUpdate', {
-        partition: i + 1,
-        status,
-        statusCode: code,
-      } satisfies PartitionUpdate);
+    for (let i = 0; i < MAX_PARTITIONS; i++) {
+      const hex = data.slice(i * 2, i * 2 + 2);
+      const statusCode = parseInt(hex, 16);
+      if (Number.isNaN(statusCode) || statusCode === 0x00) {
+        continue;
+      }
+      const status = PARTITION_STATUS[statusCode] ?? `UNKNOWN_${hex}`;
+      this.emit('partitionUpdate', { partition: i + 1, status, statusCode });
     }
   }
 
+  /**
+   * `%05`: `<MAC>,UNO,<firmware>,<unknown>,<timestamp>`. Sent at login and in
+   * reply to each heartbeat `^0D`; announced once per connection.
+   */
   private parseHostInfo(data: string): void {
-    // %05 format: <MAC>,UNO,<firmware>,<unknown>,<timestamp>
-    const parts = data.split(',');
-    if (parts.length >= 3) {
-      this.emit('hostInfo', { mac: parts[0], firmware: parts[2] } satisfies HostInfo);
+    if (this.announced) {
+      return;
     }
+    this.announced = true;
+    // The firmware field is padded, e.g. "01.01.198 -  ": keep the version number.
+    const firmware = data.split(',')[2]?.trim().split(/\s/)[0] || 'unknown';
+    this.log.info(`Connected to EnvisaLink UNO at ${this.host} (firmware ${firmware})`);
   }
 
+  /** `%06`: one trouble bitmask per partition, 8 slots. Logged when it changes. */
   private parseTroubleState(data: string): void {
-    // %06 data: 16 hex chars = 8 bytes, one per partition, each byte is a bitmask
-    const TROUBLE_BITS: Record<number, string> = {
-      0: 'service_required',
-      1: 'ac_failure',
-      2: 'wireless_device_low_battery',
-      3: 'server_offline',
-      4: 'zone_trouble',
-      5: 'system_battery_overcurrent',
-      6: 'system_bell_fault',
-      7: 'wireless_device_faulted',
-    };
-
-    for (let i = 0; i < 8; i++) {
-      const byte = parseInt(data.substr(i * 2, 2), 16);
-      if (isNaN(byte) || byte === 0) continue;
-
-      const troubles: string[] = [];
-      for (let bit = 0; bit < 8; bit++) {
-        if (byte & (1 << bit)) troubles.push(TROUBLE_BITS[bit]);
+    for (let i = 0; i < MAX_PARTITIONS; i++) {
+      const byte = parseInt(data.slice(i * 2, i * 2 + 2), 16);
+      if (Number.isNaN(byte)) {
+        continue;
       }
-      if (troubles.length > 0) {
-        this.emit('troubleUpdate', { partition: i + 1, troubles } satisfies TroubleUpdate);
+      const troubles = TROUBLE_BITS.filter((_, bit) => (byte & (1 << bit)) !== 0).join(', ');
+      if (troubles === this.partitionTroubles[i]) {
+        continue;
+      }
+      this.partitionTroubles[i] = troubles;
+      if (troubles) {
+        this.log.warn(`Partition ${i + 1} reports trouble: ${troubles}`);
+      } else {
+        this.log.info(`Partition ${i + 1} trouble cleared`);
       }
     }
   }
 
+  /**
+   * The UNO is push-only and can stay silent for hours, long enough for a
+   * stateful firewall to drop the connection without either end noticing.
+   * Poll `^0D` (read-only host info) so the link always carries traffic, and
+   * reconnect if nothing at all has arrived for a while.
+   *
+   * Do not use TCP keepalive (socket.setKeepAlive) instead: the UNO drops the
+   * connection with ETIMEDOUT about 40 seconds after it is enabled.
+   */
   private startHeartbeat(): void {
     this.stopHeartbeat();
     this.lastMessageAt = Date.now();
     this.heartbeatTimer = setInterval(() => {
-      const elapsed = Date.now() - this.lastMessageAt;
-      if (elapsed > 180_000) {
-        this.log.warn('Heartbeat timeout — reconnecting');
+      if (Date.now() - this.lastMessageAt > HEARTBEAT_TIMEOUT_MS) {
+        this.log.warn('No data from the UNO for 3 minutes: reconnecting');
         this.socket?.destroy();
         return;
       }
-      // Actively poll so an idle connection still produces traffic. The UNO is
-      // push-only and can go silent for hours, which lets a stateful firewall
-      // drop the conntrack entry and leave us with a half-open socket.
       this.send(CMD.HOST_INFO);
-    }, 60_000);
+    }, HEARTBEAT_INTERVAL_MS);
   }
 
   private stopHeartbeat(): void {
-    if (this.heartbeatTimer) {
-      clearInterval(this.heartbeatTimer);
-      this.heartbeatTimer = null;
-    }
+    this.clearTimer(this.heartbeatTimer);
+    this.heartbeatTimer = null;
   }
 
   private scheduleReconnect(): void {
-    if (this.destroyed) return;
+    if (this.destroyed) {
+      return;
+    }
+    this.clearTimer(this.reconnectTimer);
     this.reconnectTimer = setTimeout(() => {
-      this.log.info('Reconnecting to TPI...');
+      this.reconnectTimer = null;
+      this.log.info('Reconnecting to the UNO…');
       this.connect();
-    }, 10_000);
+    }, RECONNECT_DELAY_MS);
+  }
+
+  private clearTimer(timer: NodeJS.Timeout | null): void {
+    if (timer) {
+      clearTimeout(timer);
+    }
   }
 }

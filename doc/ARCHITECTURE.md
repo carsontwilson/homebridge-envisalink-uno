@@ -1,112 +1,67 @@
-# Plugin Architecture
+# Architecture
 
-## Goals
-- First-class verified Homebridge plugin (checkmark in the Homebridge UI)
-- Supports EnvisaLink UNO only (not a multi-device plugin)
-- Minimum user configuration: IP address + password only
-- Auto-discovery: zones, partition name, and initial states pulled from UNO on setup
-- Night mode support (HomeKit NIGHT_ARM via UNO ARMED_ZERO_ENTRY_DELAY)
-- Zone names are managed on the UNO device itself, not in the plugin config
-
-## Homebridge Requirements (for verified status)
-- Dynamic platform (mandatory for verified plugins)
-- ESM module (`"type": "module"` in package.json)
-- TypeScript, compiled to `dist/`
-- `engines.homebridge`: `"^1.8.0 || ^2.0.0"`
-- `engines.node`: `"^22.10.0 || ^24.0.0"`
-- `keywords`: `["homebridge-plugin"]` in package.json
-- `config.schema.json` with `"customUi": true`
-- No analytics, no unhandled exceptions
-- Files written to disk go in `api.user.storagePath()`
-- GitHub release for every published version
-- Submit via https://github.com/homebridge/plugins/issues/new/choose
-
-## File Structure
+## Files
 
 ```
-homebridge-envisalink-uno/
-├── src/
-│   ├── index.ts              # Platform registration entry point
-│   ├── platform.ts           # DynamicPlatformPlugin — discovers accessories
-│   ├── partitionAccessory.ts # SecuritySystem accessory (arm/disarm/night)
-│   ├── zoneAccessory.ts      # ContactSensor / MotionSensor / SmokeSensor
-│   ├── unoClient.ts          # TPI TCP connection, UNO protocol parsing
-│   ├── unoHttp.ts            # HTTP scraper for auto-discovery
-│   └── unoProtocol.ts        # UNO status code tables and command constants
-├── homebridge-ui/
-│   ├── public/
-│   │   └── index.html        # Custom UI: IP + password + Discover button
-│   └── server.ts             # UI server: /discover endpoint → scrapes HTTP
-├── doc/
-│   ├── UNO-PROTOCOL.md       # TPI protocol reference (this session's research)
-│   ├── ARCHITECTURE.md       # This file
-│   ├── BUGS.md               # Original plugin bugs and fixes
-│   └── *.pdf                 # Original manufacturer docs
-├── config.schema.json
-├── package.json
-└── tsconfig.json
+src/
+  index.ts               registers the platform with Homebridge
+  settings.ts            plugin name, platform name, TPI port
+  platform.ts            dynamic platform: creates, restores and removes accessories
+  partitionAccessory.ts  the partition as a HomeKit Security System
+  zoneAccessory.ts       each zone as a contact, motion, smoke or CO sensor
+  unoClient.ts           the TPI connection: login, parsing, commands, heartbeat
+  unoProtocol.ts         TPI codes, status tables, config types
+homebridge-ui/
+  public/index.html      settings screen: IP, password, PIN, Discover System
+  server.ts              settings screen backend: reads zones from the UNO web page
+doc/
+  ARCHITECTURE.md        this file
+  UNO-PROTOCOL.md        TPI protocol reference
 ```
 
-## Setup Flow (Custom UI)
+## Setup flow
 
-1. User installs plugin, opens Homebridge UI settings
-2. Custom UI shows: **IP Address** field + **Password** field + **"Discover System"** button
-3. On click, frontend calls `homebridge.request('/discover', { host, password })`
-4. `homebridge-ui/server.js` scrapes `http://<host>/` with credentials
-5. Parses zone names + states from SPAN TITLE attributes, partition name + status
-6. Returns discovered config to frontend
-7. Frontend shows preview: partition name, zone list with names
-8. `homebridge.updatePluginConfig()` + `homebridge.savePluginConfig()` writes config
-9. Plugin restarts, `discoverDevices()` creates all accessories in HomeKit
+1. The user enters the UNO's IP address, password and alarm PIN in the settings screen.
+2. **Discover System** calls `/discover` on the settings screen backend, which reads `http://<host>/` (HTTP basic auth) and parses zone numbers, names and states from the page.
+3. The user checks each zone's sensor type and saves. The config holds `host`, `password`, `pin`, `partitionName` and `zones`.
+4. On restart, the platform creates one Security System accessory for partition 1 and one sensor accessory per configured zone.
 
-## Dynamic Platform Pattern
+The plugin never reads the web page at runtime: zones come from the saved config, and live state comes from the TPI.
 
-```
-didFinishLaunching
-  → discoverDevices()
-      → read config.zones[] (populated by setup UI)
-      → for each zone: create/restore PlatformAccessory
-      → connect TPI client
-      → subscribe to zone/partition events
-      → update accessory characteristics on each event
-```
+## Accessories
 
-Cached accessories are restored by UUID. UUIDs are generated from zone number
-(stable across restarts). Stale accessories (zones removed from config) are
-unregistered automatically.
+- Accessories are restored from Homebridge's cache by UUID: `homebridge-envisalink-uno:partition:1` and `homebridge-envisalink-uno:zone:<n>`.
+- Cached accessories for zones no longer in the config are removed.
+- Each zone accessory answers HomeKit reads from the client's last known zone state, and pushes changes as they arrive.
 
-## TPI Client Design
+## TPI client (`unoClient.ts`)
 
-Single persistent TCP connection to `<host>:4025`.
-- On connect: handle `Login:` prompt → send password
-- After login: UNO auto-sends `^0D` (HostInfo) + `^0C` (InitialStateDump)
-- Parse incoming lines: dispatch `%01` (zones), `%02` (partition), `%05` (host info), `%06` (trouble)
-- Emit events: `zoneUpdate`, `partitionUpdate`, `troubleUpdate`
-- Heartbeat check every 120s (same as original plugin)
-- Reconnect on disconnect
+One persistent TCP connection to `<host>:4025`.
 
-## Accessory Types
+- **Login:** the UNO sends `Login:`, the client writes the password (never logged), and the UNO answers `OK` followed by a full state dump (`%01`, `%02`, `%04`, `%05`, `%06`). The first `%05` after each login is logged as `Connected to EnvisaLink UNO … (firmware …)`.
+- **Messages:** `%01` zone bitfield and `%02` partition status become `zoneUpdate` and `partitionUpdate` events. `%06` trouble bits are logged when they change. Command results (`^CC,RR`) other than `00` are logged as warnings with their meaning.
+- **Commands:** framed `^CC,<data>$`, with the comma even when there is no data. A command can only be sent while logged in; otherwise `send` returns false, and the Security System answers HomeKit with "No Response" instead of pretending the command worked.
+- **Reconnect:** 10 seconds after any close.
 
-| Zone type config | HomeKit accessory        |
-|-----------------|--------------------------|
-| `contact`       | ContactSensor (default)  |
-| `motion`        | MotionSensor             |
-| `smoke`         | SmokeSensor              |
-| `co`            | CarbonMonoxideSensor     |
+### Keeping the connection alive
 
-Partition → SecuritySystem with targets: STAY_ARM, AWAY_ARM, NIGHT_ARM, DISARM
+The UNO is push-only: with nothing happening it can stay silent for hours. A stateful firewall between Homebridge and the UNO can drop such an idle connection without either end noticing. Writes then succeed locally but never reach the panel, so a disarm from HomeKit silently does nothing.
 
-## HomeKit State Mapping
+- **Heartbeat:** every 60 seconds the client sends `^0D` (host info, read-only), so the connection always carries traffic. If nothing at all arrives for 3 minutes, it closes the socket and reconnects.
+- **Disarm confirmation:** after `^12` the client expects a `%02` partition update within 5 seconds. If none arrives, it logs an error, emits `commandUnconfirmed` (shown as a fault on the Security System, with the target state put back), and rebuilds the connection.
+- **No TCP keepalive:** do not call `socket.setKeepAlive()` on this socket. With it enabled, the UNO drops the connection with `ETIMEDOUT` about 40 seconds after login.
 
-| UNO code | UNO name                | HK CurrentState  | HK TargetState  |
-|----------|-------------------------|------------------|-----------------|
-| `01`     | READY                   | DISARMED         | DISARM          |
-| `02`     | READY_BYPASS            | DISARMED         | DISARM          |
-| `03`     | NOT_READY               | DISARMED         | DISARM          |
-| `04`     | ARMED_STAY              | STAY_ARM         | STAY_ARM        |
-| `05`     | ARMED_AWAY              | AWAY_ARM         | AWAY_ARM        |
-| `06`     | ARMED_MAX               | AWAY_ARM         | AWAY_ARM        |
-| `08`     | EXIT_DELAY              | DISARMED         | (last target)   |
-| `09`     | ARMED_ZERO_ENTRY_DELAY  | NIGHT_ARM        | NIGHT_ARM       |
-| `0C`     | ENTRY_DELAY             | (last current)   | (last target)   |
-| `11`     | IN_ALARM                | ALARM_TRIGGERED  | (last target)   |
+## HomeKit state mapping
+
+| UNO status | HomeKit current state | HomeKit target state |
+|---|---|---|
+| `READY`, `READY_BYPASS`, `NOT_READY` | Disarmed | Disarm |
+| `ARMED_STAY` | Stay (Home) | Stay |
+| `ARMED_AWAY`, `ARMED_MAX` | Away | Away |
+| `ARMED_ZERO_ENTRY_DELAY` | Night | Night |
+| `EXIT_DELAY`, `ENTRY_DELAY` | unchanged | unchanged |
+| `IN_ALARM` | Alarm triggered | unchanged |
+
+HomeKit has no state for exit or entry delay, so both keep the last state. Arming from HomeKit keeps the target the user picked while the exit delay runs. An entry delay while armed keeps showing armed.
+
+HomeKit Night is sent as Stay arm (`^08`): see the README.

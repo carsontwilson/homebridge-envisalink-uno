@@ -42,7 +42,7 @@ In the plugin settings, enter:
 |-------|-------------|
 | **IP Address** | The UNO's address on your local network |
 | **Password** | The TPI password from step 1 |
-| **Alarm PIN** | A user code programmed on your panel, used to disarm from HomeKit. Do not use the installer code. |
+| **Alarm PIN** | A 4 to 6 digit user code programmed on your panel, used to disarm and to arm Night from HomeKit. Do not use the installer code. |
 
 Click **Discover System** to read your zones from the UNO. Check the sensor type of each zone (contact, motion, smoke or CO), then click **Save Configuration**, then **Save**.
 
@@ -63,20 +63,22 @@ After Homebridge restarts you will have:
 
 ## HomeKit arm modes
 
-| HomeKit mode | UNO command | What the panel does |
+| HomeKit mode | Sent to the UNO | What the panel does |
 |---|---|---|
 | **Home** | `^08` Stay arm | Perimeter armed, interior motion off, entry delay on |
 | **Away** | `^09` Away arm | Everything armed, entry delay on |
-| **Night** | `^08` Stay arm | Same as Home (see below) |
+| **Night** | Keypad `*` `9` + PIN | Stay armed with **no entry delay**; needs the alarm PIN |
 | **Off** | `^12` Disarm | Disarmed; needs the alarm PIN |
 
 ### Night mode
 
-In HomeKit, Night means arming with **no entry delay**, so the alarm sounds as soon as a door opens. The UNO's published TPI commands only include Stay (`^08`) and Away (`^09`), so for now **Night arms the panel in Stay mode**.
+In HomeKit, Night means arming with **no entry delay**: the alarm sounds as soon as a door opens. The UNO's TPI has no command for this, so the plugin types the keypad sequence, `*` `9` and then your PIN, the same as "Arm No Entry (*9)" in the EyezOn app. The panel runs its normal exit delay, then shows as Night in HomeKit (the EyezOn app shows "STAY ARMED - ZERO ENTRY DELAY").
 
-EyezOn's changelog for UNO firmware 1.1.195 (October 2026) says the TPI now supports zero-entry-delay arming, but the command is not documented yet. Night mode will use it once the command is confirmed: follow [issue #1](https://github.com/carsontwilson/homebridge-envisalink-uno/issues/1).
+This needs UNO firmware 1.1.195 or later. If the panel does not arm, the Home app shows a fault for that attempt and goes back to the real state. Arming with `*9` at the keypad or in the EyezOn app also shows as Night in HomeKit.
 
-If the panel is armed with no entry delay from its own keypad, HomeKit shows it as Night.
+### If arming does not happen
+
+If the panel refuses to arm (for example a door is open), the Home app goes back to the real state and the log says why. If a status the plugin does not recognise arrives, HomeKit keeps the last known state and the log asks you to [report it](https://github.com/carsontwilson/homebridge-envisalink-uno/issues). Always trust the panel's own keypad or the EyezOn app over HomeKit, and keep a way to disarm without HomeKit.
 
 ## Zone types
 
@@ -97,7 +99,7 @@ Discovery guesses each zone's type from its name; you can change it before savin
 [EnvisaLink UNO] Connected to EnvisaLink UNO at 192.168.1.50 (firmware 01.01.198)
 ```
 
-After that, the plugin checks the connection every minute. If the UNO goes quiet for three minutes, or doesn't confirm a disarm within five seconds, the plugin reconnects. An unconfirmed disarm also shows as a fault on the Security System in the Home app, so a disarm that didn't reach the panel can't go unnoticed. Problems the panel reports (for example AC power failure or a low wireless battery) appear in the log as warnings.
+After that, the plugin checks the connection every minute. If the UNO goes quiet for three minutes, the plugin reconnects. After every arm or disarm the plugin expects the panel to report a change within five seconds. If it doesn't, the Security System shows a fault in the Home app, so a command that didn't reach the panel can't go unnoticed. Problems the panel reports (for example AC power failure or a low wireless battery) appear in the log as warnings.
 
 Turn on Homebridge debug mode to see every message exchanged with the UNO.
 
@@ -105,7 +107,7 @@ Turn on Homebridge debug mode to see every message exchanged with the UNO.
 
 ## Background
 
-This is a new plugin written for the UNO. It is not a copy of the EVL-3/4 plugins. The UNO uses different TPI commands and status codes, and has a web page the plugin can read zones from, so it needs its own implementation. The protocol notes in [doc/UNO-PROTOCOL.md](doc/UNO-PROTOCOL.md) are based on the [pyenvisalink](https://github.com/ufodone/pyenvisalink) UNO client and on testing with a real UNO. Thanks to [@haywirecoder](https://github.com/haywirecoder), whose [homebridge-envisalink-ademco](https://github.com/haywirecoder/homebridge-envisalink-ademco) was the starting point for that research.
+This is a new plugin written for the UNO. It is not a copy of the EVL-3/4 plugins. The UNO uses different TPI commands and status codes, and has a web page the plugin can read zones from, so it needs its own implementation. The protocol notes in [doc/UNO-PROTOCOL.md](doc/UNO-PROTOCOL.md) are based on Envisacor's UNO TPI Programmer's Document (v1.08), the [pyenvisalink](https://github.com/ufodone/pyenvisalink) UNO client, and testing with a real UNO. Thanks to [@haywirecoder](https://github.com/haywirecoder), whose [homebridge-envisalink-ademco](https://github.com/haywirecoder/homebridge-envisalink-ademco) was the starting point for that research.
 
 ---
 

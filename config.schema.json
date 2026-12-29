@@ -25,7 +25,7 @@
       "pin": {
         "title": "Alarm PIN",
         "type": "string",
-        "description": "Your alarm panel PIN for arming and disarming"
+        "description": "Your 4 to 6 digit alarm user code, used to disarm and to arm Night"
       },
       "partitionName": {
         "title": "Partition Name",

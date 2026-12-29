@@ -15,15 +15,31 @@ export interface PartitionUpdate {
   statusCode: number;
 }
 
-export interface UnconfirmedCommand {
-  command: string;
+export type PartitionCommand = 'arm Stay' | 'arm Away' | 'arm Night' | 'disarm';
+
+export interface CommandOutcome {
+  command: PartitionCommand;
   partition: number;
 }
 
 interface UnoClientEvents {
   zoneUpdate: [ZoneUpdate];
   partitionUpdate: [PartitionUpdate];
-  commandUnconfirmed: [UnconfirmedCommand];
+  /** The UNO answered the command with an error, e.g. the partition is not ready. */
+  commandFailed: [CommandOutcome];
+  /** No partition update followed the command: it may not have reached the panel. */
+  commandUnconfirmed: [CommandOutcome];
+}
+
+/** The arm or disarm command waiting for the panel to react. */
+interface PendingCommand extends CommandOutcome {
+  /** The TPI code whose `^CC,RR` result belongs to this command. */
+  code: string;
+  /** True once the UNO answered `^CC,00`: proof that the link is alive. */
+  acknowledged: boolean;
+  /** True once the whole command is sent and a `%02` would be its result. */
+  confirming: boolean;
+  timers: NodeJS.Timeout[];
 }
 
 const MAX_ZONES = 128;
@@ -31,7 +47,10 @@ const MAX_PARTITIONS = 8;
 const HEARTBEAT_INTERVAL_MS = 60_000;
 const HEARTBEAT_TIMEOUT_MS = 180_000;
 const RECONNECT_DELAY_MS = 10_000;
-const DISARM_CONFIRM_MS = 5_000;
+/** How long the panel has to report a partition change after a command. */
+const CONFIRM_MS = 5_000;
+/** Gap between keypresses; sent faster, the UNO can answer "buffer overrun". */
+const KEYPRESS_INTERVAL_MS = 400;
 
 /**
  * A single persistent TPI connection to an EnvisaLink UNO.
@@ -44,9 +63,8 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
   private buffer = '';
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
-  private disarmConfirmTimer: NodeJS.Timeout | null = null;
+  private pending: PendingCommand | null = null;
   private lastMessageAt = 0;
-  private lastPartitionUpdateAt = 0;
   private loggedIn = false;
   private announced = false;
   private destroyed = false;
@@ -90,6 +108,7 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
         return; // Homebridge is shutting down
       }
       this.log.warn('TPI connection closed');
+      this.settlePending('commandUnconfirmed');
       this.scheduleReconnect();
     });
 
@@ -104,7 +123,7 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
     this.destroyed = true;
     this.stopHeartbeat();
     this.clearTimer(this.reconnectTimer);
-    this.clearTimer(this.disarmConfirmTimer);
+    this.settlePending();
     this.socket?.destroy();
   }
 
@@ -114,52 +133,114 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
 
   /** Returns false if the command could not be sent. */
   sendStayArm(partition = 1): boolean {
-    return this.send(`${CMD.STAY_ARM},${partition}`);
+    return this.sendPartitionCommand('arm Stay', CMD.STAY_ARM, partition, `${CMD.STAY_ARM},${partition}`) !== null;
   }
 
   /** Returns false if the command could not be sent. */
   sendAwayArm(partition = 1): boolean {
-    return this.send(`${CMD.AWAY_ARM},${partition}`);
-  }
-
-  /**
-   * The UNO TPI has no documented command for arming with zero entry delay
-   * (`^0A` is acknowledged but has no effect), so Night arms in Stay mode.
-   * Returns false if the command could not be sent.
-   */
-  sendNightArm(partition = 1): boolean {
-    return this.send(`${CMD.STAY_ARM},${partition}`);
+    return this.sendPartitionCommand('arm Away', CMD.AWAY_ARM, partition, `${CMD.AWAY_ARM},${partition}`) !== null;
   }
 
   /** Returns false if the command could not be sent. */
   sendDisarm(pin: string, partition = 1): boolean {
-    const sent = this.send(`${CMD.DISARM},${partition},${pin}`, `${CMD.DISARM},${partition},****`);
-    if (sent) {
-      this.awaitDisarmConfirmation(partition);
+    return this.sendPartitionCommand(
+      'disarm', CMD.DISARM, partition, `${CMD.DISARM},${partition},${pin}`, `${CMD.DISARM},${partition},****`,
+    ) !== null;
+  }
+
+  /**
+   * Arms with no entry delay. The TPI has no command for this, so type it on
+   * the virtual keypad as a person would: *, 9, then the user code, one key
+   * per `^03` command. Needs UNO firmware 1.1.195 or later; on older firmware
+   * the keys are accepted but the panel does not arm, and the missing
+   * confirmation reverts HomeKit. Returns false if it could not be sent.
+   */
+  sendNightArm(pin: string, partition = 1): boolean {
+    const keys = ['*', '9', ...pin];
+    const keyCommand = (i: number) => `${CMD.KEYPRESS},${partition},${keys[i]}`;
+    const keyLog = (i: number) => (i < 2 ? keyCommand(i) : `${CMD.KEYPRESS},${partition},(PIN digit)`);
+
+    const pending = this.sendPartitionCommand('arm Night', CMD.KEYPRESS, partition, keyCommand(0), keyLog(0), false);
+    if (!pending) {
+      return false;
     }
-    return sent;
+    for (let i = 1; i < keys.length; i++) {
+      pending.timers.push(setTimeout(() => {
+        if (this.pending !== pending) {
+          return; // superseded or settled
+        }
+        if (!this.send(keyCommand(i), keyLog(i))) {
+          this.settlePending('commandUnconfirmed');
+          return;
+        }
+        if (i === keys.length - 1) {
+          this.awaitConfirmation(pending);
+        }
+      }, i * KEYPRESS_INTERVAL_MS));
+    }
+    return true;
+  }
+
+  /**
+   * Sends an arm or disarm command and tracks it until the panel reacts.
+   * A newer command replaces one still in progress (e.g. disarm during the
+   * Night key sequence stops the remaining keys). Returns null if the
+   * command could not be sent.
+   */
+  private sendPartitionCommand(
+    command: PartitionCommand,
+    code: string,
+    partition: number,
+    frame: string,
+    logAs?: string,
+    confirmNow = true,
+  ): PendingCommand | null {
+    this.settlePending();
+    if (!this.send(frame, logAs)) {
+      return null;
+    }
+    const pending: PendingCommand = { command, partition, code, acknowledged: false, confirming: false, timers: [] };
+    this.pending = pending;
+    if (confirmNow) {
+      this.awaitConfirmation(pending);
+    }
+    return pending;
   }
 
   /**
    * Writing to a half-open socket succeeds silently, so a send is not proof the
-   * panel got the command. Expect a `%02` partition update to follow; if none
-   * arrives, report it and rebuild the connection.
+   * panel got the command. Expect a `%02` partition update to follow. If none
+   * arrives, report it; and if the UNO never even acknowledged the command,
+   * the link is suspect, so rebuild it.
    */
-  private awaitDisarmConfirmation(partition: number): void {
-    this.clearTimer(this.disarmConfirmTimer);
-    const sentAt = Date.now();
-    this.disarmConfirmTimer = setTimeout(() => {
-      this.disarmConfirmTimer = null;
-      if (this.lastPartitionUpdateAt > sentAt) {
+  private awaitConfirmation(pending: PendingCommand): void {
+    pending.confirming = true;
+    pending.timers.push(setTimeout(() => {
+      if (this.pending !== pending) {
         return;
       }
       this.log.error(
-        `Disarm sent to partition ${partition} but the panel did not confirm. ` +
-        'The command may not have reached it: check the keypad.',
+        `Sent "${pending.command}" to partition ${pending.partition} but the panel did not react. ` +
+        (pending.acknowledged ? 'Check the keypad.' : 'The command may not have reached it: check the keypad.'),
       );
-      this.emit('commandUnconfirmed', { command: 'disarm', partition });
-      this.socket?.destroy();
-    }, DISARM_CONFIRM_MS);
+      this.settlePending('commandUnconfirmed');
+      if (!pending.acknowledged) {
+        this.socket?.destroy();
+      }
+    }, CONFIRM_MS));
+  }
+
+  /** Stops tracking the pending command, optionally reporting how it ended. */
+  private settlePending(outcome?: 'commandFailed' | 'commandUnconfirmed'): void {
+    const pending = this.pending;
+    if (!pending) {
+      return;
+    }
+    this.pending = null;
+    pending.timers.forEach((timer) => clearTimeout(timer));
+    if (outcome) {
+      this.emit(outcome, { command: pending.command, partition: pending.partition });
+    }
   }
 
   private send(command: string, logAs?: string): boolean {
@@ -236,13 +317,22 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
     // Other messages (e.g. %00 keypad updates, %04 bypass state) carry nothing we use.
   }
 
-  /** `^CC,RR` — the result of a command we sent. Anything but 00 is a failure. */
-  private handleCommandResult(command: string, result: string): void {
-    if (result === '00') {
+  /** `^CC,RR`: the result of a command we sent. Anything but 0 is a failure. */
+  private handleCommandResult(code: string, result: string): void {
+    const resultCode = parseInt(result, 10);
+    const pending = this.pending?.code === code ? this.pending : null;
+    if (resultCode === 0) {
+      if (pending) {
+        pending.acknowledged = true;
+      }
       return;
     }
-    const meaning = COMMAND_RESULT[result] ?? 'unknown result';
-    this.log.warn(`The UNO rejected command ${command}: ${meaning} (${result})`);
+    const meaning = COMMAND_RESULT[resultCode] ?? 'unknown result';
+    const what = pending ? `"${pending.command}" (${code})` : code;
+    this.log.warn(`The UNO rejected ${what}: ${meaning} (${result})`);
+    if (pending) {
+      this.settlePending('commandFailed');
+    }
   }
 
   /** `%01`: a bitfield of up to 128 zones, 16 bytes as hex; bit set = zone faulted. */
@@ -266,7 +356,6 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
 
   /** `%02`: one status byte (hex) per partition slot, 8 slots. */
   private parsePartitionState(data: string): void {
-    this.lastPartitionUpdateAt = Date.now();
     for (let i = 0; i < MAX_PARTITIONS; i++) {
       const hex = data.slice(i * 2, i * 2 + 2);
       const statusCode = parseInt(hex, 16);
@@ -274,6 +363,9 @@ export class UnoClient extends EventEmitter<UnoClientEvents> {
         continue;
       }
       const status = PARTITION_STATUS[statusCode] ?? `UNKNOWN_${hex}`;
+      if (this.pending?.confirming && this.pending.partition === i + 1) {
+        this.settlePending(); // the panel reacted to the command
+      }
       this.emit('partitionUpdate', { partition: i + 1, status, statusCode });
     }
   }

@@ -5,9 +5,10 @@ import type {
   PlatformAccessory,
   Service,
 } from 'homebridge';
-import type { PartitionUpdate, UnoClient } from './unoClient.js';
+import type { CommandOutcome, PartitionUpdate, UnoClient } from './unoClient.js';
 
 const PARTITION = 1;
+const ISSUES_URL = 'https://github.com/carsontwilson/homebridge-envisalink-uno/issues';
 
 /** The alarm partition as a HomeKit Security System. */
 export class PartitionAccessory {
@@ -15,6 +16,8 @@ export class PartitionAccessory {
   private currentState: CharacteristicValue;
   private targetState: CharacteristicValue;
   private statusFault: CharacteristicValue;
+  /** Unrecognised statuses already warned about, so each is logged once. */
+  private readonly unknownStatuses = new Set<string>();
 
   constructor(
     private readonly api: API,
@@ -53,9 +56,15 @@ export class PartitionAccessory {
       }
     });
 
-    client.on('commandUnconfirmed', (info) => {
-      if (info.partition === PARTITION) {
-        this.handleCommandUnconfirmed(info.command);
+    client.on('commandFailed', (outcome) => {
+      if (outcome.partition === PARTITION) {
+        this.handleCommandFailed(outcome);
+      }
+    });
+
+    client.on('commandUnconfirmed', (outcome) => {
+      if (outcome.partition === PARTITION) {
+        this.handleCommandUnconfirmed(outcome);
       }
     });
   }
@@ -69,16 +78,22 @@ export class PartitionAccessory {
     let target: CharacteristicValue;
 
     switch (update.status) {
+      case 'READY':
+      case 'READY_BYPASS':
+      case 'NOT_READY':
+        current = Current.DISARMED;
+        target = Target.DISARM;
+        break;
       case 'ARMED_STAY':
         current = Current.STAY_ARM;
         target = Target.STAY_ARM;
         break;
       case 'ARMED_AWAY':
-      case 'ARMED_MAX':
+      case 'ARMED_AWAY_ZERO_ENTRY_DELAY':
         current = Current.AWAY_ARM;
         target = Target.AWAY_ARM;
         break;
-      case 'ARMED_ZERO_ENTRY_DELAY':
+      case 'ARMED_STAY_ZERO_ENTRY_DELAY':
         current = Current.NIGHT_ARM;
         target = Target.NIGHT_ARM;
         break;
@@ -94,9 +109,17 @@ export class PartitionAccessory {
         target = this.targetState;
         break;
       default:
-        // READY, READY_BYPASS, NOT_READY and anything unrecognised: disarmed.
-        current = Current.DISARMED;
-        target = Target.DISARM;
+        // A status this plugin does not know. Never guess "disarmed": the panel
+        // may well be armed. Keep the last known state until a known one arrives.
+        if (!this.unknownStatuses.has(update.status)) {
+          this.unknownStatuses.add(update.status);
+          this.log.warn(
+            `Unrecognised partition status ${update.status}: keeping the last known state. ` +
+            `Please report it, with what the EyezOn app shows, at ${ISSUES_URL}`,
+          );
+        }
+        current = this.currentState;
+        target = this.targetState;
     }
 
     this.log.debug(`Partition status ${update.status}: current=${current} target=${target}`);
@@ -116,21 +139,33 @@ export class PartitionAccessory {
   }
 
   /**
-   * The panel never confirmed a command. Show a fault in the Home app and put
-   * the target back to the real state instead of leaving it on a change that
-   * never happened.
+   * The UNO refused the command (e.g. arming while a door is open). Put the
+   * target back to the real state instead of leaving it on a change that will
+   * not happen.
    */
-  private handleCommandUnconfirmed(command: string): void {
+  private handleCommandFailed(outcome: CommandOutcome): void {
+    this.log.warn(`The panel refused "${outcome.command}"`);
+    this.revertTarget();
+  }
+
+  /**
+   * The panel never reacted to a command. Show a fault in the Home app and put
+   * the target back to the real state.
+   */
+  private handleCommandUnconfirmed(outcome: CommandOutcome): void {
     const { Characteristic } = this.api.hap;
-    this.log.error(`The panel did not confirm "${command}": showing a fault in the Home app`);
+    this.log.error(`The panel did not confirm "${outcome.command}": showing a fault in the Home app`);
 
     this.statusFault = Characteristic.StatusFault.GENERAL_FAULT;
     this.service.updateCharacteristic(Characteristic.StatusFault, this.statusFault);
+    this.revertTarget();
+  }
 
+  private revertTarget(): void {
     const target = this.targetForCurrentState();
     if (target !== this.targetState) {
       this.targetState = target;
-      this.service.updateCharacteristic(Characteristic.SecuritySystemTargetState, target);
+      this.service.updateCharacteristic(this.api.hap.Characteristic.SecuritySystemTargetState, target);
     }
   }
 
@@ -160,16 +195,12 @@ export class PartitionAccessory {
         sent = this.client.sendAwayArm(PARTITION);
         break;
       case Target.NIGHT_ARM:
-        this.log.info('HomeKit requested: arm Night (sent as Stay)');
-        sent = this.client.sendNightArm(PARTITION);
+        this.log.info('HomeKit requested: arm Night (no entry delay, keypad *9 + PIN)');
+        sent = this.client.sendNightArm(this.requirePin('arm Night'), PARTITION);
         break;
       case Target.DISARM:
         this.log.info('HomeKit requested: disarm');
-        if (!this.pin) {
-          this.log.error('Cannot disarm: no alarm PIN configured');
-          throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST);
-        }
-        sent = this.client.sendDisarm(this.pin, PARTITION);
+        sent = this.client.sendDisarm(this.requirePin('disarm'), PARTITION);
         break;
       default:
         throw new HapStatusError(HAPStatus.INVALID_VALUE_IN_REQUEST);
@@ -180,5 +211,14 @@ export class PartitionAccessory {
       throw new HapStatusError(HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     }
     this.targetState = value;
+  }
+
+  /** The configured PIN, or a HomeKit error if there is no usable one. */
+  private requirePin(action: string): string {
+    if (!/^\d{4,6}$/.test(this.pin)) {
+      this.log.error(`Cannot ${action}: ${this.pin ? 'the alarm PIN must be 4 to 6 digits' : 'no alarm PIN configured'}`);
+      throw new this.api.hap.HapStatusError(this.api.hap.HAPStatus.INVALID_VALUE_IN_REQUEST);
+    }
+    return this.pin;
   }
 }

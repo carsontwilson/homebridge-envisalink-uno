@@ -1,5 +1,39 @@
 # Changelog
 
+## 1.0.14 (2026-12-29)
+
+### Night mode
+- **Night now arms with no entry delay.** It types the keypad sequence `*` `9`
+  and your PIN (one key at a time), the same as "Arm No Entry (*9)" in the
+  EyezOn app. Before, Night armed in Stay mode. Needs UNO firmware 1.1.195 or
+  later, and the alarm PIN.
+- The panel's "Stay armed, zero entry delay" status (`16`) now shows as Night.
+
+### Bug Fixes
+- **A status the plugin did not recognise showed as Disarmed** in HomeKit,
+  even though the panel could be armed. This happened with status `16` (armed
+  with `*9`). Unrecognised statuses now keep the last known state and are
+  logged once, with a request to report them.
+- Arming is now checked the same way disarming was: if the panel does not
+  react within five seconds, the Home app shows a fault and goes back to the
+  real state.
+- If the panel refuses a command (for example arming with a door open, or a
+  wrong PIN), the Home app goes back to the real state instead of staying on
+  "Arming…". Disarming an already-disarmed panel no longer shows a false
+  fault.
+- Results from the UNO are compared as numbers, so `0` and `00` both mean
+  accepted.
+
+### Protocol
+- Status codes, command results and trouble names now follow Envisacor's UNO
+  TPI Programmer's Document (v1.08). Status `09` is "Armed Away, zero entry
+  delay" and shows as Away; the unused `06` is gone. New result meanings:
+  `7` invalid user code, `8` out of range. Trouble bit 7 is "wireless device
+  supervisory fault".
+- `doc/UNO-PROTOCOL.md` rewritten from the official document. It corrects an
+  earlier note: `^0A` controls a programmable output (PGM), it is not an arm
+  command.
+
 ## 1.0.13 (2026-12-29)
 
 ### Bug Fixes

@@ -30,7 +30,9 @@ export class EnvisalinkUnoPlatform implements DynamicPlatformPlugin {
       return;
     }
     if (!this.config.pin) {
-      this.log.warn('No alarm PIN configured: disarming from HomeKit will not work.');
+      this.log.warn('No alarm PIN configured: disarming and Night arming from HomeKit will not work.');
+    } else if (!/^\d{4,6}$/.test(String(this.config.pin))) {
+      this.log.warn('The alarm PIN must be 4 to 6 digits: disarming and Night arming from HomeKit will not work.');
     }
 
     this.api.on('didFinishLaunching', () => {
@@ -48,7 +50,8 @@ export class EnvisalinkUnoPlatform implements DynamicPlatformPlugin {
   }
 
   private setUp(host: string, password: string): void {
-    const { pin = '', zones = [], partitionName = 'Home' } = this.config;
+    const { zones = [], partitionName = 'Home' } = this.config;
+    const pin = String(this.config.pin ?? '');
     const client = new UnoClient(host, password, this.log);
     this.client = client;
 
